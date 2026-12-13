@@ -239,6 +239,98 @@ struct DevelopBatchTests {
         guard case .conflict = batch.state(of: job) else { Issue.record("an unrecorded file passed as done"); return }
     }
 
+    @Test("Done means the checksum matches develop.json: a same-size file with other bytes is in the way")
+    func checksum() async throws {
+        let b = try Bench()
+        let batch = try b.batch([try b.raf("DSCF0001.RAF")], looks: [Bench.twoLooks[0]])
+        _ = try await run(batch, FakeRawConvCamera())
+        let job = try #require(batch.jobs.first)
+        let file = b.out.appendingPathComponent(job.file)
+        var bytes = try Data(contentsOf: file)
+        bytes[bytes.count / 2] ^= 0xFF
+        try bytes.write(to: file)
+        guard case .conflict(let why) = batch.state(of: job) else { Issue.record("a same-size file passed as done"); return }
+        #expect(why.contains("checksum"))
+    }
+
+    /// Where `store` is cut off, and what a later run (without --overwrite) must make of it.
+    struct CutOff: Sendable, CustomTestStringConvertible {
+        var step: DevelopBatch.StoreStep?
+        var overOldFile: Bool
+        var expected: DevelopBatch.FileState?   // nil: any conflict
+
+        var testDescription: String {
+            "\(step.map { "after \($0)" } ?? "before the .partial") \(overOldFile ? "over an older render" : "into an empty folder")"
+        }
+    }
+
+    @Test("Cut off at any point between the render and the rename: never done unless the file on disk is the recorded one",
+          arguments: [
+              CutOff(step: nil, overOldFile: false, expected: .todo),
+              CutOff(step: .partialWritten, overOldFile: false, expected: .todo),
+              CutOff(step: .recorded, overOldFile: false, expected: .todo),
+              CutOff(step: .renamed, overOldFile: false, expected: .done),
+              CutOff(step: nil, overOldFile: true, expected: .done),             // the old file, truly from this pair
+              CutOff(step: .partialWritten, overOldFile: true, expected: .done),
+              CutOff(step: .recorded, overOldFile: true, expected: nil),         // new record, old file of the same size
+              CutOff(step: .renamed, overOldFile: true, expected: .done),
+          ])
+    func cutOff(_ c: CutOff) async throws {
+        struct Crash: Error {}
+        let b = try Bench()
+        let raf = try b.raf("DSCF0001.RAF")
+        let look = [Bench.twoLooks[0]]
+        let old = FakeRawConvCamera.tinyJPEG(width: 3888, height: 2592)
+        let new = FakeRawConvCamera.tinyJPEG(width: 3888, height: 2593)
+        #expect(old.count == new.count && old != new)
+        if c.overOldFile { _ = try await run(try b.batch([raf], looks: look), FakeRawConvCamera()) }
+
+        let writer = try b.batch([raf], looks: look, options: .init(overwrite: c.overOldFile))
+        let job = try #require(writer.jobs.first)
+        var manifest = DevelopBatch.Manifest.load(from: b.out)
+        try FileManager.default.createDirectory(at: b.out, withIntermediateDirectories: true)
+        if let step = c.step {
+            do {
+                try writer.store(new, for: job, manifest: &manifest) { if $0 == step { throw Crash() } }
+                Issue.record("store didn't reach \(step)")
+            } catch is Crash {}
+        }
+
+        let later = try b.batch([raf], looks: look)
+        let state = later.state(of: try #require(later.jobs.first))
+        if let expected = c.expected {
+            #expect(state == expected)
+        } else if case .conflict = state {} else {
+            Issue.record("expected a conflict, got \(state)")
+        }
+        if state == .done {
+            let onDisk = try Data(contentsOf: b.out.appendingPathComponent(job.file))
+            #expect(onDisk == (c.step == .renamed ? new : old))
+        }
+    }
+
+    @Test("One render the camera refuses fails that job only; the batch goes on and leaves no .partial behind")
+    func oneRenderFails() async throws {
+        let b = try Bench()
+        let rafs = try [b.raf("DSCF0001.RAF"), b.raf("DSCF0002.RAF")]
+        let profileWrites = Mutex(0)
+        var cfg = FakeRawConvCamera.Config()
+        cfg.rejectProfile = { _ in profileWrites.withLock { $0 += 1; return $0 == 1 } }
+        let (summary, progress) = try await run(try b.batch(rafs), FakeRawConvCamera(config: cfg))
+        #expect(summary == DevelopBatch.Summary(rendered: 3, failed: 1))
+        guard case .failed(let why) = progress.first?.outcome else { Issue.record("the first job should fail"); return }
+        #expect(why.contains("InvalidDevicePropValue"))
+        #expect(try b.files() == ["DSCF0001__acros.jpg", "DSCF0002__acros.jpg", "DSCF0002__classic.jpg", "develop.json"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: b.out.path).allSatisfy { !$0.hasSuffix(".partial") })
+    }
+
+    @Test("A recipe that can't be fingerprinted is refused up front, never matched against any record")
+    func unfingerprintable() throws {
+        let b = try Bench()
+        let look = DevelopBatch.Look(name: "odd", label: "Odd", settings: RenderSettings(exposure: .nan))
+        #expect(throws: RawConvError.self) { try b.batch([try b.raf("DSCF0001.RAF")], looks: [look]) }
+    }
+
     @Test("The camera stops answering: the batch stops with the power-cycle hint, keeps what is done, and a rerun goes on")
     func wedge() async throws {
         let b = try Bench()

@@ -3,9 +3,10 @@
 // Only the RAW-conversion profile (D185) changes; C1–C7 are never read or written. The source RAFs are only read.
 //
 // Resuming: `develop.json` in the output folder records, per file, what made it (RAF path and size, the recipe's settings,
-// the D185 layout and the D183 value) as a fingerprint. A file counts as done only when its record matches and its size is
-// the recorded one. A render is written under a hidden `.partial` name, recorded, then renamed, so an interrupted write
-// never looks done. A file that is there but wasn't made by this pair is left alone unless `overwrite` is set.
+// the D185 layout and the D183 value) as a fingerprint, and the file's SHA-256. A file counts as done only when its record
+// matches and its bytes hash to the recorded checksum (the size is compared first, so a mismatch costs no read). A render
+// is written under a hidden `.partial` name, recorded, then renamed, so an interrupted write never looks done, even over an
+// older file of the same size. A file that is there but wasn't made by this pair is left alone unless `overwrite` is set.
 import CryptoKit
 import Foundation
 
@@ -139,6 +140,9 @@ public struct DevelopBatch: Sendable {
         Self.makeUnique(&named) { $0.name } set: { $0.name = $1 }
         for l in named {
             do { try l.settings.validate() } catch { throw RawConvError.invalidSettings("recipe \(l.label): \(error)") }
+            do { _ = try Self.canonicalJSON(l.settings) } catch {
+                throw RawConvError.invalidSettings("recipe \(l.label) can't be recorded in \(Self.manifestName): \(error)")
+            }
         }
         var list = try Self.rafFiles(in: inputs).map(Self.source(at:))
         Self.makeUnique(&list) { $0.name } set: { $0.name = $1 }
@@ -157,7 +161,8 @@ public struct DevelopBatch: Sendable {
         "\(s.name)__\(l.name)" + (options.rehearsal ? ".REHEARSAL" : "") + ".jpg"
     }
 
-    /// Done, to do, or in the way, from `develop.json` and the files on disk.
+    /// Done, to do, or in the way, from `develop.json` and the files on disk. Reads the whole file when its record and
+    /// size match, to compare the checksum.
     public func state(of job: Job) -> FileState { state(of: job, manifest: Manifest.load(from: out)) }
 
     func state(of job: Job, manifest: Manifest) -> FileState {
@@ -167,15 +172,27 @@ public struct DevelopBatch: Sendable {
         guard let rec = manifest.files[job.file] else {
             return .conflict("\(job.file) is already there and develop.json doesn't say what made it")
         }
-        guard rec.fingerprint == fingerprint(job) else {
+        let fp: String
+        do { fp = try fingerprint(job) } catch {
+            return .conflict("can't tell what made \(job.file): recipe \"\(job.look.label)\" can't be fingerprinted (\(error))")
+        }
+        guard rec.fingerprint == fp else {
             return .conflict("\(job.file) was made from another RAF or another version of recipe \"\(job.look.label)\"")
         }
         guard rec.bytes == size else { return .conflict("\(job.file) is \(size) bytes, develop.json says \(rec.bytes)") }
+        let sum: String
+        do { sum = try Self.sha256(of: url) } catch {
+            return .conflict("can't read \(job.file) to check it: \(error.localizedDescription)")
+        }
+        guard sum == rec.sha256 else {
+            return .conflict("\(job.file) doesn't match the checksum develop.json recorded (an interrupted --overwrite?)")
+        }
         return .done
     }
 
-    /// What made a file: the RAF (path and size), the recipe's settings, the layout and the D183 value.
-    public func fingerprint(_ job: Job) -> String {
+    /// What made a file: the RAF (path and size), the recipe's settings, the layout and the D183 value. Throws when the
+    /// settings can't be encoded (a non-finite number), so two such recipes never share a fingerprint.
+    public func fingerprint(_ job: Job) throws -> String {
         struct Key: Encodable {
             var raf: String
             var rafBytes: Int
@@ -184,12 +201,33 @@ public struct DevelopBatch: Sendable {
             var start: Int
             var rehearsal: Bool
         }
-        let e = JSONEncoder()
-        e.outputFormatting = [.sortedKeys]
         let key = Key(raf: job.source.url.standardizedFileURL.path, rafBytes: job.source.bytes, settings: job.look.settings,
                       layout: options.layout, start: options.start.rawValue, rehearsal: options.rehearsal)
-        let data = (try? e.encode(key)) ?? Data()
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return Self.hex(SHA256.hash(data: try Self.canonicalJSON(key)))
+    }
+
+    static func canonicalJSON(_ value: some Encodable) throws -> Data {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]
+        return try e.encode(value)
+    }
+
+    static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
+
+    /// SHA-256 of a file, read 1 MiB at a time (each chunk released before the next, so a 40 MB render isn't held twice).
+    static func sha256(of url: URL) throws -> String {
+        let h = try FileHandle(forReadingFrom: url)
+        defer { try? h.close() }
+        var hasher = SHA256()
+        var more = true
+        while more {
+            more = try autoreleasepool {
+                guard let chunk = try h.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+                hasher.update(data: chunk)
+                return true
+            }
+        }
+        return hex(hasher.finalize())
     }
 
     // MARK: Run
@@ -223,7 +261,10 @@ public struct DevelopBatch: Sendable {
         var index = 0
         var renderClock: ContinuousClock.Instant?
         var renderedTime: Double = 0
-        let todoTotal = all.filter { problem($0.source) == nil && state(of: $0, manifest: manifest) != .done }.count
+        // Each file is looked at (and, when its record matches, hashed) once per run.
+        var states: [String: FileState] = [:]
+        for job in all where problem(job.source) == nil { states[job.file] = state(of: job, manifest: manifest) }
+        let todoTotal = states.values.filter { $0 != .done }.count
         var todoLeft = todoTotal
 
         func report(_ job: Job, _ outcome: Outcome, ms: Double? = nil) {
@@ -248,7 +289,7 @@ public struct DevelopBatch: Sendable {
             }
             var pending: [Job] = []
             for job in mine {
-                switch state(of: job, manifest: manifest) {
+                switch states[job.file] ?? .todo {
                 case .done: report(job, .alreadyDone)
                 case .conflict(let why):
                     todoLeft -= 1
@@ -313,19 +354,39 @@ public struct DevelopBatch: Sendable {
         return summary
     }
 
-    /// `.partial` file → record in develop.json → rename. Whatever is interrupted, the final name is complete or absent.
-    func store(_ data: Data, for job: Job, manifest: inout Manifest) throws {
+    /// The points `store` passes, in order.
+    enum StoreStep: Sendable, CustomStringConvertible {
+        case partialWritten, recorded, renamed
+
+        var description: String {
+            switch self {
+            case .partialWritten: "the .partial is written"
+            case .recorded: "develop.json is written"
+            case .renamed: "the rename"
+            }
+        }
+    }
+
+    /// `.partial` file → record in develop.json → rename. Wherever it is interrupted, the final name is either absent, the
+    /// recorded render, or an older file whose checksum no longer matches the record (so it isn't taken for done).
+    /// `checkpoint` runs after each step (tests use it to cut the store off there).
+    func store(_ data: Data, for job: Job, manifest: inout Manifest,
+               checkpoint: (StoreStep) throws -> Void = { _ in }) throws {
         let final = out.appendingPathComponent(job.file)
         let partial = out.appendingPathComponent(".\(job.file).partial")
+        let fp = try fingerprint(job)
         try data.write(to: partial)
+        try checkpoint(.partialWritten)
         manifest.files[job.file] = Manifest.Record(
-            raf: job.source.url.standardizedFileURL.path, recipe: job.look.label, fingerprint: fingerprint(job),
-            bytes: data.count, sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+            raf: job.source.url.standardizedFileURL.path, recipe: job.look.label, fingerprint: fp,
+            bytes: data.count, sha256: Self.hex(SHA256.hash(data: data)),
             startValue: options.start.rawValue, rehearsal: options.rehearsal)
         try manifest.write(to: out)
+        try checkpoint(.recorded)
         guard rename(partial.path, final.path) == 0 else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: final.path])
         }
+        try checkpoint(.renamed)
     }
 
     static func describe(_ e: any Error) -> String {

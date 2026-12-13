@@ -376,6 +376,116 @@ struct FujiRawConverterTests {
         await #expect(throws: CameraError.self) { try await conv.connect(timeout: .seconds(1)) }
     }
 
+    /// How the camera answers the USB-mode read (D16E), whatever the fake would have said.
+    enum ModeAnswer: Sendable, CustomTestStringConvertible {
+        case code(UInt16)
+        case shortValue
+        case transportError
+
+        var testDescription: String {
+            switch self {
+            case .code(let c): PTP.Response.name(c)
+            case .shortValue: "OK with one byte"
+            case .transportError: "transport error"
+            }
+        }
+    }
+
+    /// Answers D16E from a script, then passes everything else (and D16E once the script runs out) to the fake.
+    private actor ScriptedMode: PTPTransport {
+        let fake: FakeRawConvCamera
+        private var script: [ModeAnswer]
+        private(set) var modeReads = 0
+
+        init(_ fake: FakeRawConvCamera, _ script: [ModeAnswer]) {
+            self.fake = fake
+            self.script = script
+        }
+
+        func open(timeout: Duration) async throws { try await fake.open(timeout: timeout) }
+        func close() async { await fake.close() }
+        func transact(_ op: UInt16, params: [UInt32], dataOut: Data?, timeout: Duration?) async throws -> PTPResult {
+            if op == PTP.Op.getDevicePropValue, params.first == UInt32(FujiProp.usbMode) {
+                modeReads += 1
+                if !script.isEmpty {
+                    switch script.removeFirst() {
+                    case .code(let c): return PTPResult(code: c)
+                    case .shortValue: return PTPResult(code: PTP.Response.ok, data: Data([6]))
+                    case .transportError: throw CameraError.transport("USB pipe stalled")
+                    }
+                }
+            }
+            return try await fake.transact(op, params: params, dataOut: dataOut, timeout: timeout)
+        }
+    }
+
+    private static func converter(_ transport: any PTPTransport) -> FujiRawConverter {
+        FujiRawConverter(transport: transport,
+                         timing: .init(pollInterval: .milliseconds(1), renderTimeout: .seconds(45), uploadTimeout: .seconds(15),
+                                       downloadTimeout: .seconds(15), commandTimeout: .seconds(15), busyRetryInterval: .zero))
+    }
+
+    @Test("USB CARD READER (D16E DevicePropNotSupported) → needsUSBMode naming the mode to set; nothing is sent")
+    func cardReaderMode() async throws {
+        let fake = FakeRawConvCamera()
+        let conv = Self.converter(ScriptedMode(fake, [.code(PTP.Response.devicePropNotSupported)]))
+        do {
+            try await conv.connect(timeout: .seconds(1))
+            Issue.record("connected without knowing the USB mode")
+        } catch let CameraError.needsUSBMode(detail) {
+            #expect(detail.contains("USB RAW CONV./BACKUP RESTORE"))
+            #expect(detail.contains("DevicePropNotSupported"))
+        }
+        await #expect(throws: CameraError.self) { try await conv.loadRaf(data: FakeRawConvCamera.tinyRAF()) }
+        #expect(await !fake.ops.contains(FujiRawConverter.Op.sendObjectInfo))
+        #expect(await !fake.ops.contains(FujiRawConverter.Op.sendObject2))
+    }
+
+    @Test("Any other failed USB-mode read refuses too, instead of assuming RAW CONV.", arguments: [
+        ModeAnswer.code(PTP.Response.generalError), .code(PTP.Response.accessDenied), .shortValue, .transportError,
+    ])
+    func unreadableMode(_ answer: ModeAnswer) async throws {
+        let fake = FakeRawConvCamera()
+        let conv = Self.converter(ScriptedMode(fake, [answer]))
+        await #expect(throws: (any Error).self) { try await conv.connect(timeout: .seconds(1)) }
+        await #expect(throws: CameraError.self) { try await conv.loadRaf(data: FakeRawConvCamera.tinyRAF()) }
+        #expect(await !fake.ops.contains(FujiRawConverter.Op.sendObjectInfo))
+    }
+
+    @Test("DeviceBusy on the USB-mode read is asked again; 6 then connects")
+    func busyMode() async throws {
+        let fake = FakeRawConvCamera()
+        let scripted = ScriptedMode(fake, [.code(PTP.Response.deviceBusy), .code(PTP.Response.deviceBusy)])
+        let conv = Self.converter(scripted)
+        let info = try await conv.connect(timeout: .seconds(1))
+        #expect(info.usbMode == 6)
+        #expect(await scripted.modeReads == 3)
+        _ = try await conv.loadRaf(data: FakeRawConvCamera.tinyRAF())
+        #expect(await fake.ops.contains(FujiRawConverter.Op.sendObject2))
+    }
+
+    @Test("A camera that stays busy on the USB-mode read is refused, not assumed ready")
+    func busyForever() async throws {
+        let fake = FakeRawConvCamera()
+        let conv = FujiRawConverter(
+            transport: ScriptedMode(fake, Array(repeating: .code(PTP.Response.deviceBusy), count: 10_000)),
+            timing: .init(renderTimeout: .zero, busyRetryInterval: .zero))
+        await #expect(throws: CameraError.self) { try await conv.connect(timeout: .seconds(1)) }
+        #expect(await !fake.ops.contains(FujiRawConverter.Op.sendObjectInfo))
+    }
+
+    @Test("A RAF is never sent before connect has confirmed the USB mode")
+    func loadBeforeConnect() async throws {
+        let fake = FakeRawConvCamera()
+        let conv = Self.converter(fake)
+        await #expect(throws: CameraError.self) { try await conv.loadRaf(data: FakeRawConvCamera.tinyRAF()) }
+        #expect(await fake.ops.isEmpty)
+        try await conv.connect(timeout: .seconds(1))
+        await conv.disconnect()
+        await #expect(throws: CameraError.self) { try await conv.loadRaf(data: FakeRawConvCamera.tinyRAF()) }
+        #expect(await !fake.ops.contains(FujiRawConverter.Op.sendObjectInfo))
+    }
+
     @Test("Missing RAW-conversion codes in DeviceInfo are reported, not fatal")
     func notAdvertised() async throws {
         var c = FakeRawConvCamera.Config()
