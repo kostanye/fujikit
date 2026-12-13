@@ -73,6 +73,8 @@ fuji rawconv DSCF0001.RAF --recipe examples/recipes/street-chrome.json
 
 # Develop a folder of RAFs with one or more recipes, full size, in the camera; a rerun skips what is done
 fuji develop ~/Pictures/shoot --recipe examples/recipes/street-chrome.json --out ~/Pictures/shoot-developed --dry-run
+# The same, square: the camera crops each full-size JPEG to 1:1 around the centre (RAFs untouched; checked on a GFX100S only)
+fuji develop ~/Pictures/shoot --recipe examples/recipes/street-chrome.json --out ~/Pictures/shoot-square --aspect 1:1
 
 # Take one frame over USB and save its RAW and JPEG (bodies with USB TETHER SHOOTING AUTO; tried only on a GFX100S 2.13)
 fuji shoot --dest ~/Pictures/tether

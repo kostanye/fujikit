@@ -13,6 +13,9 @@ enum DevelopCLI {
             Camera: CONNECTION MODE › USB RAW CONV./BACKUP RESTORE. One connection for the batch; each RAF is uploaded
             once and rendered with every recipe into <out>/<photo>__<recipe>.jpg (full size). Never touches C1–C7,
             only reads the RAFs. develop.json in <out> records what made each file, so a rerun skips what is done.
+          --aspect R         the camera crops the full-size JPEG around the centre to R: 4:3, 1:1, 5:4, 3:2, 16:9
+                             (checked on a GFX100S only; RAFs from other models are skipped). Files are
+                             <photo>__<recipe>__1x1.jpg; a JPEG not at the size measured for R is an error. Not with --preview
           --preview          the camera's quick conversion (D183 = 0, smaller) instead of full size (D183 = 1)
           --overwrite        render again and replace files that are already there
           --dry-run          no camera: list what would be rendered, what is done and what is in the way
@@ -22,7 +25,7 @@ enum DevelopCLI {
             Ctrl-C stops after the current render. Exit code 1 when anything failed or the batch stopped early.
         """
 
-    static let valued: Set<String> = ["--recipe", "--out", "--render-timeout", "--timeout", "--catalog"]
+    static let valued: Set<String> = ["--recipe", "--out", "--aspect", "--render-timeout", "--timeout", "--catalog"]
     static let switches: Set<String> = ["--preview", "--overwrite", "--dry-run", "--rehearse", "--verbose", "-v", "--help", "-h"]
 
     static func run(_ argv: [String]) async throws -> Int32 {
@@ -56,19 +59,31 @@ enum DevelopCLI {
         let timeout = try seconds("--timeout", 30)
         let catalog = try seconds("--catalog", 15)
         let rehearse = flags.contains("--rehearse")
+        var aspect: RenderAspect?
+        if let a = values["--aspect"] {
+            guard let r = RenderAspect(argument: a) else {
+                throw CameraError.invalid("develop: --aspect \"\(a)\" isn't one of "
+                                          + RenderAspect.allCases.map(\.rawValue).joined(separator: ", "))
+            }
+            guard !flags.contains("--preview") else {
+                throw CameraError.invalid("develop: --aspect needs the full-size render; --preview (D183 = 0) ignores the image size")
+            }
+            aspect = r
+        }
 
         // Every recipe and every RAF header is checked here, before the camera is touched.
         let looks = try recipes.map { path in
             DevelopBatch.Look(recipe: try Recipe.single(from: Data(contentsOf: URL(fileURLWithPath: path)), pathLabel: path))
         }
         let options = DevelopBatch.Options(start: flags.contains("--preview") ? .zero : .one,
-                                           overwrite: flags.contains("--overwrite"), rehearsal: rehearse)
+                                           overwrite: flags.contains("--overwrite"), rehearsal: rehearse, aspect: aspect)
         let batch = try DevelopBatch(inputs: inputs, looks: looks,
                                      out: URL(fileURLWithPath: (outPath as NSString).expandingTildeInPath), options: options)
         let usable = batch.sources.filter { $0.problem == nil }
         print("\(batch.sources.count) RAF(s), \(usable.count) usable × \(looks.count) recipe(s): "
               + batch.looks.map { "\($0.name) (\($0.label))" }.joined(separator: ", "))
-        print("\(options.start == .one ? "full size (D183 = 1)" : "preview (D183 = 0)") · out: \(batch.out.path)")
+        print("\(options.start == .one ? "full size (D183 = 1)" : "preview (D183 = 0)")"
+              + (aspect.map { " · aspect \($0.rawValue), cropped by the camera" } ?? "") + " · out: \(batch.out.path)")
         for s in batch.sources where s.problem != nil { print("  skip \(s.url.lastPathComponent): \(s.problem!)") }
 
         if flags.contains("--dry-run") {
@@ -94,8 +109,9 @@ enum DevelopCLI {
             cfg.model = usable[0].model ?? cfg.model
             cfg.pollsUntilReady = 3
             cfg.recordsUploads = false
+            let full = aspect.flatMap { RenderAspect.verifiedSize($0, model: cfg.model) } ?? (11648, 8736)
             cfg.renderBytes = options.start == .one
-                ? FakeRawConvCamera.tinyJPEG(width: 11648, height: 8736) : FakeRawConvCamera.tinyJPEG(width: 4000, height: 3000)
+                ? FakeRawConvCamera.tinyJPEG(width: full.width, height: full.height) : FakeRawConvCamera.tinyJPEG(width: 4000, height: 3000)
             transport = FakeRawConvCamera(config: cfg)
             print("REHEARSAL: fake camera, nothing leaves this Mac and nothing is rendered")
         } else {
