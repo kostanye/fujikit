@@ -3,7 +3,9 @@
 //
 // Sequence, as libgphoto2 drives Fujifilm bodies (`CITED libgphoto2 (LGPL-2.1)`; described here, no code taken):
 //
+//   1015 D037 = 1                     with settings only: the mode dial is on P, S, A or M (anything else: stop here)
 //   1016 D207 = 2                     the computer has control
+//   1015 D037 = 1                     with settings only, again: the dial wasn't turned meanwhile (else control goes back)
 //   1016 …                            settings for this frame, if any: each old value read first, each new one read back
 //   1007 GetObjectHandles             what is in the camera already (never touched; no answer = no picture)
 //   1016 D208 = 0x0200, 100E          half press
@@ -237,6 +239,8 @@ public actor FujiTether {
         if deviceInfo.properties.contains(LiveProps.priorityMode.code) {
             try await set(LiveProps.priorityMode, LivePriority.pc.rawValue, "to hand control to the computer (D207)")
         }
+        // The dial may have been turned since the first look: read it again now, before the first write.
+        if !settings.isEmpty { try await requireDialOffCustomSlot() }
         try await apply(settings)
         // Without this list, files already in the camera would pass for this frame's and be deleted.
         let listed = try await retrying("listing the files already in the camera") { try await listFiles() }
@@ -383,9 +387,10 @@ public actor FujiTether {
 
     // MARK: Settings
 
-    /// D037, with DeviceBusy asked again. A GFX 100S with C6's settings read 7 (`VERIFIED-HW 2026-12-13`); 1 = the dial's
-    /// own P/S/A/M state and 2…8 = C1…C7 is `HYPOTHESIS`. Whether a live change is saved into the slot depends on a menu
-    /// item (D307) whose values aren't confirmed, so anything but a plain 1 stops here, before anything is written.
+    /// D037, with DeviceBusy asked again. A GFX 100S read 1 with the dial on A, and 7 with C6's settings on the camera
+    /// (`VERIFIED-HW 2026-12-13`); 1 = P/S/A/M and 2…8 = C1…C7 is `HYPOTHESIS`. Whether a live change is saved into the
+    /// slot depends on a menu item (D307) whose values aren't confirmed, so anything but a plain 1 stops here, before
+    /// anything is written. Asked before control is taken and again right after.
     private func requireDialOffCustomSlot() async throws {
         let code = LiveProps.shootingMode.code
         let r = try await read([code])
@@ -447,14 +452,18 @@ public actor FujiTether {
         var linkLost = false
         for _ in 0..<3 where !linkLost {
             wrong = []
-            for w in back {
+            for (i, w) in back.enumerated() {
                 do {
                     let now = try await read([w.propID]).values[w.propID]
                     if let now, LiveLook.sameValue(w.propID, now, w.bytes) { continue }
                     if let problem = try await write(w) { wrong.append(problem) }
+                } catch let e as CameraError where e.isLinkFailure {
+                    // Nothing more can be asked: this one and every one after it are unconfirmed, whatever they are now.
+                    wrong += back[i...].map { "\(Self.shouldBe($0)): not checked, \(e)" }
+                    linkLost = true
+                    break
                 } catch {
-                    wrong.append("\(LiveProbe.label(w.propID)) should be \(LiveProbe.describe(w.propID, w.bytes)): \(error)")
-                    if let e = error as? CameraError, e.isLinkFailure { linkLost = true; break }
+                    wrong.append("\(Self.shouldBe(w)): \(error)")
                 }
             }
             if wrong.isEmpty {
@@ -465,6 +474,10 @@ public actor FujiTether {
         }
         notRestored = wrong
         log("NOT put back: \(wrong.joined(separator: "; "))")
+    }
+
+    private static func shouldBe(_ w: PropWrite) -> String {
+        "\(LiveProbe.label(w.propID)) should be \(LiveProbe.describe(w.propID, w.bytes))"
     }
 
     /// Nil when the camera took it. The read-back may lag the write, so it gets a few tries.

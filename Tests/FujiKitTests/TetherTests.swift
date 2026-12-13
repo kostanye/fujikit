@@ -368,6 +368,66 @@ private func expectUntouched(_ fake: FakeTetherCamera) async {
     #expect(await fake.config.settings == FakeTetherCamera.sampleSettings())
 }
 
+/// The reasons of a `settingsRefused`; any other outcome is recorded as a failure.
+private func refusal(_ body: () async throws -> Void) async -> [String] {
+    do {
+        try await body()
+        Issue.record("should have failed")
+    } catch let TetherError.settingsRefused(why) {
+        return why
+    } catch {
+        Issue.record("expected settingsRefused, got \(error)")
+    }
+    return []
+}
+
+/// Stands between the tether and the fake camera, for what the fake doesn't play by itself.
+private actor Tap: PTPTransport {
+    let fake: FakeTetherCamera
+    /// The next write to this property reaches the camera, but its answer is lost.
+    private var loseAnswerTo: UInt16?
+    /// What D037 reads once the computer has control (D207 = 2), as if the dial was turned just then.
+    private let dialInControl: Data?
+    private var inControl = false
+    /// Every property read and write fails, as when the cable is pulled.
+    private var cut = false
+
+    init(_ fake: FakeTetherCamera, loseAnswerTo: UInt16? = nil, dialInControl: Data? = nil) {
+        self.fake = fake
+        self.loseAnswerTo = loseAnswerTo
+        self.dialInControl = dialInControl
+    }
+
+    func pullCable() { cut = true }
+
+    func open(timeout: Duration) async throws { try await fake.open(timeout: timeout) }
+    func close() async { await fake.close() }
+
+    func transact(_ op: UInt16, params: [UInt32], dataOut: Data?, timeout: Duration?) async throws -> PTPResult {
+        let prop = UInt16(truncatingIfNeeded: params.first ?? 0)
+        let onProperty = op == PTP.Op.getDevicePropValue || op == PTP.Op.setDevicePropValue
+        if cut, onProperty { throw CameraError.disconnected("cable pulled") }
+        if op == PTP.Op.getDevicePropValue, prop == LiveProps.shootingMode.code, inControl, let d = dialInControl {
+            return PTPResult(code: PTP.Response.ok, data: d)
+        }
+        let r = try await fake.transact(op, params: params, dataOut: dataOut, timeout: timeout)
+        if op == PTP.Op.setDevicePropValue, r.isOK {
+            if prop == LiveProps.priorityMode.code, let d = dataOut { inControl = LE.u16([UInt8](d), 0) == LivePriority.pc.rawValue }
+            if prop == loseAnswerTo {
+                loseAnswerTo = nil
+                throw CameraError.timeout("PTP 0x1016")
+            }
+        }
+        return r
+    }
+}
+
+private func connected(through tap: Tap) async throws -> FujiTether {
+    let tether = FujiTether(transport: tap, timing: .camera, clock: TestClock())
+    try await tether.connect(timeout: .seconds(5))
+    return tether
+}
+
 @Suite("Settings for a tethered frame", .timeLimit(.minutes(1)))
 struct ShootSettingsTests {
     @Test("Exposure applies to the frame and is put back")
@@ -428,9 +488,11 @@ struct ShootSettingsTests {
     @Test("A setting a later one moved: no picture, and both are put back")
     func movedByLater() async throws {
         let (tether, fake) = try await connected { $0.alsoSets = [0x500D: (0x500F, PTPPack.u32(1600))] }
-        await #expect(throws: TetherError.self) {
-            try await tether.shoot(settings: ShootSettings(iso: .iso(800), shutter: 4921).writes(), store: nowhere)
+        let why = await refusal {
+            _ = try await tether.shoot(settings: ShootSettings(iso: .iso(800), shutter: 4921).writes(), store: nowhere)
         }
+        #expect(why.count == 1)
+        #expect(why.first?.hasPrefix(LiveProbe.label(0x500F)) == true)
         #expect(await fake.framesShot == 0)
         await expectUntouched(fake)
         await expectReleased(fake)
@@ -439,9 +501,10 @@ struct ShootSettingsTests {
     @Test("A setting that can't be read first is never written: there would be no way back")
     func unreadableBefore() async throws {
         let (tether, fake) = try await connected { $0.busyReads = [0x500D: 1_000] }
-        await #expect(throws: TetherError.self) {
-            try await tether.shoot(settings: ShootSettings(iso: .iso(800), shutter: 4921).writes(), store: nowhere)
+        let why = await refusal {
+            _ = try await tether.shoot(settings: ShootSettings(iso: .iso(800), shutter: 4921).writes(), store: nowhere)
         }
+        #expect(why == ["\(LiveProbe.label(0x500D)) can't be read"])
         #expect(await fake.settingWrites.isEmpty)
         #expect(await fake.framesShot == 0)
         await expectReleased(fake)
@@ -531,19 +594,95 @@ struct ShootSettingsTests {
           arguments: [nil, PTPPack.u16(0), PTPPack.u16(0xF0), PTPPack.u16(9), Data([1]), PTPPack.u32(1)] as [Data?])
     func dialUnclear(dial: Data?) async throws {
         let (tether, fake) = try await connected { $0.dial = dial }
-        await #expect(throws: TetherError.self) {
+        let why = await refusal {
+            _ = try await tether.shoot(settings: ShootSettings(iso: .iso(800)).writes(), store: nowhere)
+        }
+        #expect(why.count == 1)
+        #expect(why.first?.contains("D037") == true)
+        #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
+    }
+
+    @Test("A busy dial is asked again, and its answer counts")
+    func dialBusy() async throws {
+        let (tether, fake) = try await connected { $0.dial = PTPPack.u16(7); $0.busyReads = [0xD037: 3] }
+        await #expect(throws: TetherError.onCustomSlot(6)) {
             try await tether.shoot(settings: ShootSettings(iso: .iso(800)).writes(), store: nowhere)
         }
         #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
     }
 
-    @Test("A busy dial is asked again; one that stays busy is not taken for an answer", arguments: [3, 1_000])
-    func dialBusy(busy: Int) async throws {
-        let (tether, fake) = try await connected { $0.dial = PTPPack.u16(7); $0.busyReads = [0xD037: busy] }
-        await #expect(throws: TetherError.self) {
+    @Test("A dial that stays busy is not taken for an answer, not even for P, S, A or M")
+    func dialStaysBusy() async throws {
+        let (tether, fake) = try await connected { $0.busyReads = [0xD037: 1_000] }
+        let why = await refusal {
+            _ = try await tether.shoot(settings: ShootSettings(iso: .iso(800)).writes(), store: nowhere)
+        }
+        #expect(why.count == 1)
+        #expect(why.first?.contains("D037") == true)
+        #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
+    }
+
+    @Test("The dial is read again once the computer has control: turned to C6 by then, nothing is written")
+    func dialTurnedAfterControl() async throws {
+        let fake = FakeTetherCamera()
+        let tether = try await connected(through: Tap(fake, dialInControl: PTPPack.u16(7)))
+        await #expect(throws: TetherError.onCustomSlot(6)) {
             try await tether.shoot(settings: ShootSettings(iso: .iso(800)).writes(), store: nowhere)
         }
-        #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
+        #expect(await fake.settingWrites.isEmpty)
+        #expect(await fake.framesShot == 0)
+        await expectReleased(fake)
+    }
+
+    @Test("A write whose answer is lost may have changed the setting: it is put back all the same")
+    func lostAnswer() async throws {
+        let fake = FakeTetherCamera()
+        let tether = try await connected(through: Tap(fake, loseAnswerTo: 0x500F))
+        await #expect(throws: CameraError.timeout("PTP 0x1016")) {
+            try await tether.shoot(settings: ShootSettings(iso: .iso(800), shutter: 4921).writes(), store: nowhere)
+        }
+        #expect(await fake.settingWrites == [0x500F, 0x500F])   // not repeated: once to change, once to put back
+        #expect(await fake.framesShot == 0)
+        await expectUntouched(fake)
+        await expectReleased(fake)
+    }
+
+    @Test("A link lost while putting back: every setting not confirmed is named, with its old value")
+    func linkLostWhilePuttingBack() async throws {
+        let fake = FakeTetherCamera()
+        let tap = Tap(fake)
+        let tether = try await connected(through: tap)
+        let want = ShootSettings(iso: .iso(800), shutter: 4921, compensation: -2)
+        let frame = try await tether.shoot(settings: want.writes()) { _ in
+            await tap.pullCable()
+            return URL(fileURLWithPath: "/")
+        }
+        #expect(frame.saved.count == 2)
+        let old = FakeTetherCamera.sampleSettings()
+        let expected = [0x5010, 0x500D, 0x500F].map { (c: UInt16) in "\(LiveProbe.label(c)) should be \(LiveProbe.describe(c, old[c]!))" }
+        #expect(frame.notRestored.count == expected.count)
+        for (line, start) in zip(frame.notRestored, expected) {
+            #expect(line.hasPrefix(start))
+            #expect(line.contains("not checked"))
+        }
+    }
+
+    @Test("A second frame while one is being taken is refused, and the first goes on")
+    func secondShootRefused() async throws {
+        let (tether, fake) = try await connected { $0.holdHalfPress = true; $0.refuseWrite = 0x500D }
+        let first = Task { try await tether.shoot(settings: ShootSettings(iso: .iso(800)).writes(), store: nowhere) }
+        while await !fake.isHolding { await Task.yield() }
+        await #expect(throws: CameraError.invalid("a frame is already being taken")) {
+            try await tether.shoot(settings: ShootSettings(shutter: 4921).writes(), store: nowhere)
+        }
+        #expect(await fake.priority == LivePriority.pc.rawValue)
+        #expect(await fake.config.settings[0x500F] == PTPPack.u32(800))
+        await fake.letGo()
+        let frame = try await first.value
+        #expect(frame.notRestored.isEmpty)
+        #expect(await fake.framesShot == 1)
+        await expectUntouched(fake)
+        await expectReleased(fake)
     }
 
     @Test("A busy dial that then reads P, S, A or M lets the frame go on")

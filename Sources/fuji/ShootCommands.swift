@@ -76,12 +76,6 @@ enum ShootCLI {
             LiveLook.describe(settings).forEach { print("  " + $0) }
         }
         if dryRun { print("DRY RUN: no camera contacted, nothing changed, no picture taken."); return }
-        let folder = dest.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/Dial In/tether")
-        // A folder that can't be written must fail before the shutter, not after.
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        guard FileManager.default.isWritableFile(atPath: folder.path) else { throw CameraError.invalid("can't write in \(folder.path)") }
-
         let transport: any PTPTransport
         if rehearse {
             transport = FakeTetherCamera()
@@ -108,6 +102,11 @@ enum ShootCLI {
             }
             return
         }
+        // --show above needs no folder and makes none. A folder that can't be written must fail before the shutter.
+        let folder = dest.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/Dial In/tether")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard FileManager.default.isWritableFile(atPath: folder.path) else { throw CameraError.invalid("can't write in \(folder.path)") }
         let task = Task {
             let info = try await tether.connect(timeout: .seconds(timeout))
             print("\(info.model) fw \(info.deviceVersion)")
