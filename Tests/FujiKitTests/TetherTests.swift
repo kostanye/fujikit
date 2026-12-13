@@ -1,18 +1,38 @@
 // One tethered frame against a fake GFX 100S: the order of the steps, what is deleted and when, and that the camera gets
 // its control back whatever goes wrong.
 import Foundation
+import Synchronization
 import Testing
 @testable import FujiKit
 
-// Generous enough for a loaded machine running the whole suite.
-private let fast = FujiTether.Timing(command: .seconds(15), download: .seconds(15), focus: .milliseconds(500),
-                                     firstFile: .seconds(1), settle: .milliseconds(500), poll: .milliseconds(1), busyRetry: .zero)
+/// Virtual time: a sleep moves it on at once, so every deadline is a number of polls, whatever the machine's load.
+private final class TestClock: TetherClock {
+    private let elapsed = Mutex<Duration>(.zero)
+    /// A sleep never ends by itself, only by cancellation.
+    private let stalls: Bool
 
-private func connected(_ configure: (inout FakeTetherCamera.Config) -> Void = { _ in }) async throws -> (FujiTether, FakeTetherCamera) {
+    init(stalls: Bool = false) { self.stalls = stalls }
+
+    var now: Duration { elapsed.withLock { $0 } }
+
+    func sleep(for duration: Duration) async throws {
+        if stalls { try await Task.sleep(for: .seconds(86_400)) }
+        try Task.checkCancellation()
+        elapsed.withLock { $0 += duration }
+        await Task.yield()
+    }
+}
+
+private func tether(_ fake: FakeTetherCamera, _ clock: TestClock = TestClock()) -> FujiTether {
+    FujiTether(transport: fake, timing: .camera, clock: clock)
+}
+
+private func connected(_ configure: (inout FakeTetherCamera.Config) -> Void = { _ in },
+                       clock: TestClock = TestClock()) async throws -> (FujiTether, FakeTetherCamera) {
     var cfg = FakeTetherCamera.Config()
     configure(&cfg)
     let fake = FakeTetherCamera(config: cfg)
-    let tether = FujiTether(transport: fake, timing: fast)
+    let tether = tether(fake, clock)
     try await tether.connect(timeout: .seconds(5))
     return (tether, fake)
 }
@@ -33,7 +53,7 @@ private func expectReleased(_ fake: FakeTetherCamera) async {
     #expect(await fake.halfPressed == false)
 }
 
-@Suite("Tethered frame")
+@Suite("Tethered frame", .timeLimit(.minutes(1)))
 struct TetherTests {
     @Test("RAW and JPEG are saved side by side, then deleted from the camera")
     func rawAndJPEG() async throws {
@@ -74,16 +94,22 @@ struct TetherTests {
 
     @Test("Focus that never ends is given up")
     func focusHangs() async throws {
-        let (tether, fake) = try await connected { $0.focus = [1] }
+        let clock = TestClock()
+        let (tether, fake) = try await connected({ $0.focus = [1] }, clock: clock)
         await #expect(throws: TetherError.focusTimeout) { try await tether.shoot { _ in URL(fileURLWithPath: "/") } }
+        #expect(clock.now >= FujiTether.Timing.camera.focus)
         #expect(await fake.framesShot == 0)
         await expectReleased(fake)
     }
 
     @Test("No file after the release is an error, and control is returned")
     func noFile() async throws {
-        let (tether, fake) = try await connected { $0.files = [] }
-        await #expect(throws: TetherError.self) { try await tether.shoot { _ in URL(fileURLWithPath: "/") } }
+        let clock = TestClock()
+        let (tether, fake) = try await connected({ $0.files = [] }, clock: clock)
+        await #expect(throws: TetherError.noFile(waited: .seconds(30) + .microseconds(3906 * 2))) {
+            try await tether.shoot { _ in URL(fileURLWithPath: "/") }
+        }
+        #expect(clock.now >= .seconds(30))
         #expect(await fake.framesShot == 1)
         await expectReleased(fake)
     }
@@ -129,12 +155,21 @@ struct TetherTests {
         await expectReleased(fake)
     }
 
-    @Test("A lost answer to the release is never repeated: the shutter may have fired")
-    func releaseNotRepeated() async throws {
+    @Test("A lost answer to the half press is not repeated, and the button is let go")
+    func halfPressNotRepeated() async throws {
         let (tether, fake) = try await connected { $0.timeoutOn = PTP.Op.initiateCapture }
         await #expect(throws: CameraError.self) { try await tether.shoot { _ in URL(fileURLWithPath: "/") } }
         // The half press and the attempt to let it go.
         #expect(await fake.ops.filter { $0 == PTP.Op.initiateCapture }.count == 2)
+        #expect(await fake.priority == 1)
+    }
+
+    @Test("A lost answer to the shutter release is never repeated: the shutter may have fired")
+    func releaseNotRepeated() async throws {
+        let (tether, fake) = try await connected { $0.timeoutOnRelease = LiveRelease.fullPressReleaseHalf }
+        await #expect(throws: CameraError.self) { try await tether.shoot { _ in URL(fileURLWithPath: "/") } }
+        #expect(await fake.releases == [0x0200, 0x0304, 0x0004])
+        #expect(await fake.framesShot == 1)
         #expect(await fake.priority == 1)
     }
 
@@ -149,15 +184,61 @@ struct TetherTests {
         #expect(await fake.deleted.isEmpty)
     }
 
-    @Test("Files that were there before are neither downloaded nor deleted")
-    func alreadyThere() async throws {
-        let (tether, fake) = try await connected { $0.alreadyThere = [7, 9] }
+    @Test("Files that were there before are neither downloaded nor deleted, even if the first list is busy",
+          arguments: [0, 1, 3])
+    func alreadyThere(busyLists: Int) async throws {
+        let (tether, fake) = try await connected { $0.alreadyThere = [7, 9]; $0.busy = [PTP.Op.getObjectHandles: busyLists] }
         try await withFolder { out in
             let frame = try await tether.shoot { try out.store($0) }
             #expect(frame.alreadyThere == 2)
             #expect(frame.saved.count == 2)
         }
         #expect(await fake.handlesInCamera == [7, 9])
+        #expect(await fake.deleted == [0x1000, 0x1001])
+    }
+
+    @Test("No list of the files already there: no half press, nothing deleted, control returned")
+    func listStaysBusy() async throws {
+        let (tether, fake) = try await connected { $0.alreadyThere = [7]; $0.busy = [PTP.Op.getObjectHandles: 1_000] }
+        await #expect(throws: TetherError.refused("to list the files already in it, so no picture was taken",
+                                                 code: PTP.Response.deviceBusy)) {
+            try await tether.shoot { _ in URL(fileURLWithPath: "/") }
+        }
+        #expect(await fake.releases.isEmpty)
+        #expect(await fake.deleted.isEmpty)
+        await expectReleased(fake)
+    }
+
+    @Test("A camera busy writing the next file is waited for")
+    func busyWhileWriting() async throws {
+        // 10 s of busy answers, five times `settle`.
+        let (tether, fake) = try await connected { $0.busyAfterFirstFile = 100 }
+        try await withFolder { out in
+            let frame = try await tether.shoot { try out.store($0) }
+            #expect(frame.saved.map(\.kind) == [.raf, .jpeg])
+        }
+        #expect(await fake.handlesInCamera.isEmpty)
+    }
+
+    @Test("A camera that stays busy is an error that says a file may still be in it")
+    func busyTooLong() async throws {
+        let clock = TestClock()
+        let (tether, fake) = try await connected({ $0.busyAfterFirstFile = 100_000 }, clock: clock)
+        try await withFolder { out in
+            do {
+                _ = try await tether.shoot { try out.store($0) }
+                Issue.record("should have failed")
+            } catch let TetherError.incomplete(saved, failed) {
+                #expect(saved.count == 1)
+                #expect(failed.count == 1)
+                #expect(failed[0].contains("may be there"))
+            }
+            #expect(names(out) == ["GFX100S-20261213-132226.RAF"])
+        }
+        let timing = FujiTether.Timing.camera
+        #expect(clock.now >= timing.firstFile + timing.busyLimit)
+        #expect(clock.now < timing.firstFile + timing.busyLimit + .seconds(1))
+        await expectReleased(fake)
     }
 
     @Test("DeviceBusy is waited out everywhere")
@@ -176,18 +257,25 @@ struct TetherTests {
 
     @Test("Cancelling while focusing still lets go and returns control")
     func cancelled() async throws {
-        var cfg = FakeTetherCamera.Config()
-        cfg.focus = [1]
-        let fake = FakeTetherCamera(config: cfg)
-        var timing = fast
-        timing.focus = .seconds(60)
-        let tether = FujiTether(transport: fake, timing: timing)
-        try await tether.connect()
+        let (tether, fake) = try await connected({ $0.focus = [1] }, clock: TestClock(stalls: true))
         let task = Task { try await tether.shoot { _ in URL(fileURLWithPath: "/") } }
-        while await !fake.halfPressed { try await Task.sleep(for: .milliseconds(1)) }
+        while await !fake.halfPressed { await Task.yield() }
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(await fake.framesShot == 0)
+        await expectReleased(fake)
+    }
+
+    @Test("Cancelling during the half press stops before the shutter, even if focus is already there")
+    func cancelledBeforeRelease() async throws {
+        let (tether, fake) = try await connected { $0.focus = [2]; $0.holdHalfPress = true }
+        let task = Task { try await tether.shoot { _ in URL(fileURLWithPath: "/") } }
+        while await !fake.isHolding { await Task.yield() }
+        task.cancel()
+        await fake.letGo()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(await fake.framesShot == 0)
+        #expect(await fake.releases == [0x0200, 0x0004])
         await expectReleased(fake)
     }
 
@@ -196,7 +284,28 @@ struct TetherTests {
         var cfg = FakeTetherCamera.Config()
         cfg.usbMode = mode
         let fake = FakeTetherCamera(config: cfg)
-        await #expect(throws: TetherError.self) { try await FujiTether(transport: fake, timing: fast).connect() }
+        await #expect(throws: TetherError.self) { try await tether(fake).connect() }
+        #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
+    }
+
+    @Test("A busy connection mode is read again, and the wrong one still refused")
+    func wrongModeAfterBusy() async throws {
+        var cfg = FakeTetherCamera.Config()
+        cfg.usbMode = 6
+        cfg.busy = [PTP.Op.getDevicePropValue: 2]
+        let fake = FakeTetherCamera(config: cfg)
+        await #expect(throws: TetherError.wrongMode("it is in USB RAW CONV./BACKUP RESTORE")) { try await tether(fake).connect() }
+        #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
+    }
+
+    @Test("A connection mode the camera won't tell is refused, unless it is DevicePropNotSupported",
+          arguments: [(1_000, nil), (0, PTP.Response.generalError), (0, PTP.Response.accessDenied)] as [(Int, UInt16?)])
+    func modeUnknown(busy: Int, refusal: UInt16?) async throws {
+        var cfg = FakeTetherCamera.Config()
+        cfg.busy = [PTP.Op.getDevicePropValue: busy]
+        if let refusal { cfg.refuse = [PTP.Op.getDevicePropValue: refusal] }
+        let fake = FakeTetherCamera(config: cfg)
+        await #expect(throws: TetherError.self) { try await tether(fake).connect() }
         #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
     }
 
@@ -205,7 +314,7 @@ struct TetherTests {
         var cfg = FakeTetherCamera.Config()
         cfg.offersCapture = false
         let fake = FakeTetherCamera(config: cfg)
-        await #expect(throws: TetherError.self) { try await FujiTether(transport: fake, timing: fast).connect() }
+        await #expect(throws: TetherError.self) { try await tether(fake).connect() }
     }
 
     @Test("Storing never replaces a file and leaves no temporary files")
@@ -216,6 +325,20 @@ struct TetherTests {
             let b = try out.store(file)
             #expect(a != b)
             #expect(names(out) == ["GFX100S-20261213-132226-2.JPG", "GFX100S-20261213-132226.JPG"])
+        }
+    }
+
+    @Test("A frame keeps one name for RAW and JPEG when its first choice is taken")
+    func oneNamePerFrame() async throws {
+        let (tether, _) = try await connected()
+        try await withFolder { first in
+            try FileManager.default.createDirectory(at: first.folder, withIntermediateDirectories: true)
+            try Data([1]).write(to: first.folder.appendingPathComponent("GFX100S-20261213-132226.RAF"))
+            let out = TetherFolder(folder: first.folder, stem: first.stem)
+            #expect(out.stem == "GFX100S-20261213-132226-2")
+            _ = try await tether.shoot { try out.store($0) }
+            #expect(names(out) == ["GFX100S-20261213-132226-2.JPG", "GFX100S-20261213-132226-2.RAF",
+                                   "GFX100S-20261213-132226.RAF"])
         }
     }
 

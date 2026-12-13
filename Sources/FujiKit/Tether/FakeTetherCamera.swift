@@ -29,6 +29,12 @@ public actor FakeTetherCamera: PTPTransport {
         public var refuse: [UInt16: UInt16] = [:]
         /// Throw a timeout on this operation.
         public var timeoutOn: UInt16?
+        /// Throw a timeout on InitiateCapture when D208 holds this value. The shutter still fires on 0x0304.
+        public var timeoutOnRelease: UInt16?
+        /// GetObjectHandles answers DeviceBusy this many times after the frame's first file shows up (writing the rest).
+        public var busyAfterFirstFile = 0
+        /// Don't answer the half press until `letGo()`.
+        public var holdHalfPress = false
 
         public init() {}
     }
@@ -49,6 +55,8 @@ public actor FakeTetherCamera: PTPTransport {
     private var objects: [UInt32: (name: String, data: Data)] = [:]
     private var coming: [(polls: Int, handle: UInt32, name: String, data: Data)] = []
     private var nextHandle: UInt32 = 0x1000
+    private var writing = 0
+    private var held: CheckedContinuation<Void, Never>?
 
     public init(config: Config = Config()) {
         self.config = config
@@ -56,6 +64,13 @@ public actor FakeTetherCamera: PTPTransport {
     }
 
     public var handlesInCamera: [UInt32] { objects.keys.sorted() }
+    /// The half press arrived and waits for `letGo()`.
+    public var isHolding: Bool { held != nil }
+
+    public func letGo() {
+        held?.resume()
+        held = nil
+    }
 
     public func open(timeout: Duration) async throws {}
     public func close() async { closed = true }
@@ -78,12 +93,21 @@ public actor FakeTetherCamera: PTPTransport {
             return ok(info.encoded())
         case PTP.Op.getDevicePropValue: return read(UInt16(first))
         case PTP.Op.setDevicePropValue: return write(UInt16(first), [UInt8](dataOut ?? Data()))
-        case PTP.Op.initiateCapture: return pressed()
+        case PTP.Op.initiateCapture:
+            if config.holdHalfPress, release == LiveRelease.halfPress {
+                await withCheckedContinuation { held = $0 }
+            }
+            let r = pressed()
+            if let lost = config.timeoutOnRelease, lost == releases.last { throw CameraError.timeout("PTP 0x100E") }
+            return r
         case PTP.Op.getStorageInfo: return ok(PTPPack.u16(Int(config.storageType)) + Data(count: 24))
         case PTP.Op.getObjectHandles:
+            if writing > 0 { writing -= 1; return PTPResult(code: PTP.Response.deviceBusy) }
+            let noneYet = coming.count == config.files.count
             for i in coming.indices { coming[i].polls -= 1 }
             for c in coming where c.polls <= 0 { objects[c.handle] = (c.name, c.data) }
             coming.removeAll { $0.polls <= 0 }
+            if noneYet, coming.count < config.files.count { writing = config.busyAfterFirstFile }
             return ok(FujiArray.encode([FujiTether.liveViewHandle] + objects.keys.sorted()))
         case PTP.Op.getObjectInfo:
             guard let o = objects[first] else { return PTPResult(code: PTP.Response.invalidObjectHandle) }

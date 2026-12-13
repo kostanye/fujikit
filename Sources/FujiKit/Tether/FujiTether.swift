@@ -4,11 +4,11 @@
 // Sequence, as libgphoto2 drives Fujifilm bodies (`CITED libgphoto2 (LGPL-2.1)`; described here, no code taken):
 //
 //   1016 D207 = 2                     the computer has control
-//   1007 GetObjectHandles             what is in the camera already (never touched)
+//   1007 GetObjectHandles             what is in the camera already (never touched; no answer = no picture)
 //   1016 D208 = 0x0200, 100E          half press
 //   1015 D209 until it isn't 1        2 focused, 3 failed; a GFX 100S answered 4 and the frame was in focus
 //   1016 D208 = 0x0304, 100E          full press, then let the half press go
-//   1007 until new handles appear     a RAW + JPEG frame is two objects
+//   1007 until new handles appear     a RAW + JPEG frame is two objects; DeviceBusy = still writing
 //   1008 / 1009 / 100B                per file: info, bytes, delete
 //   1016 D207 = 1                     the camera has control again, also after an error
 //
@@ -54,17 +54,20 @@ public actor FujiTether {
         public var firstFile: Duration
         /// No new file for this long after the last one = the frame is complete.
         public var settle: Duration
+        /// How much longer than `firstFile` DeviceBusy answers may keep the wait for files going.
+        public var busyLimit: Duration
         public var poll: Duration
         public var busyRetry: Duration
 
         public init(command: Duration = .seconds(10), download: Duration = .seconds(180), focus: Duration = .seconds(10),
-                    firstFile: Duration = .seconds(30), settle: Duration = .seconds(2), poll: Duration = .milliseconds(100),
-                    busyRetry: Duration = .milliseconds(400)) {
+                    firstFile: Duration = .seconds(30), settle: Duration = .seconds(2), busyLimit: Duration = .seconds(60),
+                    poll: Duration = .milliseconds(100), busyRetry: Duration = .milliseconds(400)) {
             self.command = command
             self.download = download
             self.focus = focus
             self.firstFile = firstFile
             self.settle = settle
+            self.busyLimit = busyLimit
             self.poll = poll
             self.busyRetry = busyRetry
         }
@@ -127,14 +130,20 @@ public actor FujiTether {
 
     public let transport: any PTPTransport
     public let timing: Timing
+    private let clock: any TetherClock
     private let log: @Sendable (String) -> Void
     public private(set) var deviceInfo = PTPDeviceInfo()
     private var halfPressed = false
     private var builtInMemory: [UInt32: Bool] = [:]
 
     public init(transport: any PTPTransport, timing: Timing = .camera, log: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.init(transport: transport, timing: timing, clock: SystemTetherClock(), log: log)
+    }
+
+    init(transport: any PTPTransport, timing: Timing, clock: any TetherClock, log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.transport = transport
         self.timing = timing
+        self.clock = clock
         self.log = log
     }
 
@@ -146,15 +155,21 @@ public actor FujiTether {
         do { try await transport.open(timeout: timeout) } catch CameraError.noCamera { throw TetherError.noCamera }
         let info = try await send("its device info", PTP.Op.getDeviceInfo)
         deviceInfo = try PTPDeviceInfo(parsing: info.data)
-        // A GFX 100S in tether mode answered D16E = 5 to us, but DevicePropNotSupported to libgphoto2, so only a
-        // readable, different value is a verdict.
-        let d16e = try await transport.command(PTP.Op.getDevicePropValue, [UInt32(LiveProps.usbMode.code)], timeout: timing.command)
-        if d16e.isOK, d16e.data.count >= 2 {
+        // A GFX 100S in tether mode answered D16E = 5 to us, but DevicePropNotSupported to libgphoto2: that answer alone
+        // lets us go on. Any other refusal, DeviceBusy included, stops before anything is written.
+        let d16e = try await retrying("reading the connection mode (D16E)") {
+            try await transport.command(PTP.Op.getDevicePropValue, [UInt32(LiveProps.usbMode.code)], timeout: timing.command)
+        }
+        switch d16e.code {
+        case PTP.Response.ok:
+            guard d16e.data.count >= 2 else { throw CameraError.transport("unreadable connection mode (D16E) from the camera") }
             let mode = LE.u16([UInt8](d16e.data), 0)
             if mode != 5 {
                 let name = [6: "USB RAW CONV./BACKUP RESTORE", 8: "USB WEBCAM"][mode] ?? "connection mode \(mode)"
                 throw TetherError.wrongMode("it is in \(name)")
             }
+        case PTP.Response.devicePropNotSupported: break
+        default: throw TetherError.refused("to tell its connection mode (D16E)", code: d16e.code)
         }
         guard deviceInfo.operations.contains(Self.initiateCapture), deviceInfo.properties.contains(LiveProps.release.code) else {
             throw TetherError.wrongMode("the \(deviceInfo.model) doesn't offer a shutter release over USB in this mode")
@@ -183,13 +198,19 @@ public actor FujiTether {
         if deviceInfo.properties.contains(LiveProps.priorityMode.code) {
             try await set(LiveProps.priorityMode, LivePriority.pc.rawValue, "to hand control to the computer (D207)")
         }
-        let before = Set(try await handles() ?? [])
+        // Without this list, files already in the camera would pass for this frame's and be deleted.
+        let listed = try await retrying("listing the files already in the camera") { try await listFiles() }
+        guard listed.code != PTP.Response.deviceBusy else {
+            throw TetherError.refused("to list the files already in it, so no picture was taken", code: listed.code)
+        }
+        let before = Set(try handles(in: listed))
         if !before.isEmpty { log("\(before.count) file(s) already in the camera; leaving them alone") }
         let exposure = await exposureTime()
 
         halfPressed = true   // set first: if the answer is lost, the button must still be let go
         try await press(LiveRelease.halfPress, "the half press")
         try await waitForFocus()
+        try Task.checkCancellation()   // the last moment a Ctrl-C can still stop the picture
         try await press(LiveRelease.fullPressReleaseHalf, "the shutter release")
         halfPressed = false
 
@@ -197,10 +218,15 @@ public actor FujiTether {
         var saved: [Saved] = []
         var failed: [String] = []
         let wait = timing.firstFile + exposure * 2   // long exposure noise reduction doubles it
-        var deadline = ContinuousClock.now + wait
+        let start = clock.now
+        let limit = start + wait + timing.busyLimit
+        var deadline = start + wait
+        var busy = false
         while true {
             try Task.checkCancellation()
-            let new = (try await handles() ?? []).filter { !done.contains($0) }
+            let listed = try await listFiles()
+            busy = listed.code == PTP.Response.deviceBusy
+            let new = busy ? [] : try handles(in: listed).filter { !done.contains($0) }
             for h in new {
                 done.insert(h)
                 do {
@@ -213,9 +239,17 @@ public actor FujiTether {
                     }
                 }
             }
-            if !new.isEmpty { deadline = ContinuousClock.now + timing.settle }
-            if ContinuousClock.now >= deadline { break }
-            try await Task.sleep(for: timing.poll)
+            if !new.isEmpty {
+                deadline = clock.now + timing.settle
+            } else if busy {
+                // Busy = still exposing or writing a file: keep waiting, but not forever.
+                deadline = min(max(deadline, clock.now + timing.settle), limit)
+            }
+            if clock.now >= deadline { break }
+            try await clock.sleep(for: timing.poll)
+        }
+        if busy {
+            failed.append("the camera was still busy after \(clock.now - start), so a file of this frame may be there")
         }
         if !failed.isEmpty { throw TetherError.incomplete(saved: saved.map(\.url.path), failed: failed) }
         if saved.isEmpty { throw TetherError.noFile(waited: wait) }
@@ -223,7 +257,7 @@ public actor FujiTether {
     }
 
     private func waitForFocus() async throws {
-        let deadline = ContinuousClock.now + timing.focus
+        let deadline = clock.now + timing.focus
         while true {
             let r = try await transport.command(PTP.Op.getDevicePropValue, [UInt32(LiveProps.afStatus.code)], timeout: timing.command)
             if r.code != PTP.Response.deviceBusy {
@@ -239,8 +273,8 @@ public actor FujiTether {
                     return
                 }
             }
-            if ContinuousClock.now >= deadline { throw TetherError.focusTimeout }
-            try await Task.sleep(for: timing.poll)
+            if clock.now >= deadline { throw TetherError.focusTimeout }
+            try await clock.sleep(for: timing.poll)
         }
     }
 
@@ -308,10 +342,12 @@ public actor FujiTether {
 
     // MARK: Wire
 
-    /// Nil when the camera is too busy to say (it exposes or writes a file).
-    private func handles() async throws -> [UInt32]? {
-        let r = try await transport.command(PTP.Op.getObjectHandles, [0xFFFF_FFFF, 0, 0], timeout: timing.command)
-        if r.code == PTP.Response.deviceBusy { return nil }
+    private func listFiles() async throws -> PTPResult {
+        try await transport.command(PTP.Op.getObjectHandles, [0xFFFF_FFFF, 0, 0], timeout: timing.command)
+    }
+
+    /// The handles in a GetObjectHandles answer that isn't DeviceBusy.
+    private func handles(in r: PTPResult) throws -> [UInt32] {
         guard r.isOK else { throw TetherError.refused("to list its files", code: r.code) }
         if r.data.isEmpty { return [] }
         guard let list = FujiArray.decodeValidated(r.data) else { throw CameraError.transport("unreadable file list from the camera") }
@@ -351,12 +387,25 @@ public actor FujiTether {
         var tries = 0
         while r.code == PTP.Response.deviceBusy, tries < Self.busyRetries {
             tries += 1
-            try await Task.sleep(for: timing.busyRetry)
+            try await clock.sleep(for: timing.busyRetry)
             r = try await body()
         }
         if tries > 0 { log("\(what): \(PTP.Response.name(r.code)) after \(tries) busy retries") }
         return r
     }
+}
+
+/// What FujiTether reads the time from and waits with. Tests pass a virtual one.
+protocol TetherClock: Sendable {
+    /// Time since an arbitrary start.
+    var now: Duration { get }
+    func sleep(for duration: Duration) async throws
+}
+
+struct SystemTetherClock: TetherClock {
+    private let start = ContinuousClock.now
+    var now: Duration { ContinuousClock.now - start }
+    func sleep(for duration: Duration) async throws { try await Task.sleep(for: duration) }
 }
 
 extension CameraError {
@@ -372,12 +421,15 @@ extension CameraError {
 /// Stores tethered files: one name per frame, RAW and JPEG side by side, never over an existing file.
 public struct TetherFolder: Sendable {
     public let folder: URL
-    /// Shared by the files of one frame, e.g. "GFX100S-20261213-132226".
+    /// Shared by the files of one frame, e.g. "GFX100S-20261213-132226", or "…-2" if a file already has that name.
     public let stem: String
 
+    /// Make one per frame: the name is chosen here, free for every extension, so RAW and JPEG keep the same one.
     public init(folder: URL, stem: String) {
         self.folder = folder
-        self.stem = stem
+        let taken = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        self.stem = (1...999).lazy.map { stem + ($0 == 1 ? "" : "-\($0)") }
+            .first { name in !taken.contains { $0.hasPrefix(name + ".") } } ?? stem
     }
 
     public static func stem(model: String, date: Date, timeZone: TimeZone = .current) -> String {
