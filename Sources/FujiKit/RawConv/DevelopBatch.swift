@@ -3,10 +3,15 @@
 // Only the RAW-conversion profile (D185) changes; C1–C7 are never read or written. The source RAFs are only read.
 //
 // Resuming: `develop.json` in the output folder records, per file, what made it (RAF path and size, the recipe's settings,
-// the D185 layout and the D183 value) as a fingerprint, and the file's SHA-256. A file counts as done only when its record
-// matches and its bytes hash to the recorded checksum (the size is compared first, so a mismatch costs no read). A render
-// is written under a hidden `.partial` name, recorded, then renamed, so an interrupted write never looks done, even over an
-// older file of the same size. A file that is there but wasn't made by this pair is left alone unless `overwrite` is set.
+// the D185 layout, the D183 value and the aspect ratio) as a fingerprint, and the file's SHA-256. A file counts as done
+// only when its record matches and its bytes hash to the recorded checksum (the size is compared first, so a mismatch
+// costs no read). A render is written under a hidden `.partial` name, recorded, then renamed, so an interrupted write
+// never looks done, even over an older file of the same size. A file that is there but wasn't made by this pair is left
+// alone unless `overwrite` is set.
+//
+// Aspect ratio (`Options.aspect`): the camera crops the full-size render around the centre (D185 field 3, D183 = 1). Only
+// ratios checked on the RAF's model are taken (`RenderAspect.verified`), the ratio is in the file name
+// (`<photo>__<recipe>__1x1.jpg`) and in the fingerprint, and a JPEG that comes back in another ratio is an error.
 import CryptoKit
 import Foundation
 
@@ -51,13 +56,16 @@ public struct DevelopBatch: Sendable {
         public var overwrite: Bool
         /// Against a fake camera: files are named `….REHEARSAL.jpg` and are never Fuji renders.
         public var rehearsal: Bool
+        /// Crop the full-size render to this ratio in the camera; nil = the shot's own. Needs `start == .one`.
+        public var aspect: RenderAspect?
 
         public init(start: FujiRawConverter.StartValue = .one, layout: D185Layout = .full, overwrite: Bool = false,
-                    rehearsal: Bool = false) {
+                    rehearsal: Bool = false, aspect: RenderAspect? = nil) {
             self.start = start
             self.layout = layout
             self.overwrite = overwrite
             self.rehearsal = rehearsal
+            self.aspect = aspect
         }
     }
 
@@ -133,7 +141,8 @@ public struct DevelopBatch: Sendable {
     public let options: Options
 
     /// Checks every recipe and reads every RAF's header; nothing is uploaded. Throws `RawConvError.invalidSettings` for a
-    /// recipe the camera can't take. RAFs with a problem stay in `sources` with `problem` set and are skipped.
+    /// recipe the camera can't take, or an aspect ratio with the preview. RAFs with a problem (including a model the
+    /// aspect ratio wasn't checked on) stay in `sources` with `problem` set and are skipped.
     public init(inputs: [URL], looks: [Look], out: URL, options: Options = Options()) throws {
         guard !looks.isEmpty else { throw RawConvError.invalidSettings("no recipe to develop with") }
         var named = looks.map { l in var l = l; l.name = RenderVariant.slug(l.name); return l }   // never a path
@@ -144,7 +153,29 @@ public struct DevelopBatch: Sendable {
                 throw RawConvError.invalidSettings("recipe \(l.label) can't be recorded in \(Self.manifestName): \(error)")
             }
         }
+        if let aspect = options.aspect {
+            guard options.start == .one else {
+                throw RawConvError.invalidSettings("aspect \(aspect.rawValue) needs the full-size render (D183 = 1); "
+                                                   + "the preview (D183 = 0) ignores the image size")
+            }
+            guard options.layout.imageSize != nil else {
+                throw RawConvError.invalidSettings("aspect \(aspect.rawValue) needs the full D185 layout (field 3, image size)")
+            }
+            if let l = named.first(where: { $0.settings.imageSize != nil }) {
+                throw RawConvError.invalidSettings("recipe \(l.label) sets image_size \"\(l.settings.imageSize!)\"; "
+                                                   + "it can't be combined with aspect \(aspect.rawValue)")
+            }
+        }
         var list = try Self.rafFiles(in: inputs).map(Self.source(at:))
+        if let aspect = options.aspect {
+            for i in list.indices where list[i].problem == nil {
+                let model = list[i].model ?? ""
+                if !RenderAspect.verified(forModel: model).contains(aspect) {
+                    let checked = RenderAspect.verifiedSizes.keys.sorted().joined(separator: ", ")
+                    list[i].problem = "aspect \(aspect.rawValue) isn't checked on \(model) (checked on \(checked))"
+                }
+            }
+        }
         Self.makeUnique(&list) { $0.name } set: { $0.name = $1 }
         self.sources = list
         self.looks = named
@@ -158,7 +189,7 @@ public struct DevelopBatch: Sendable {
     }
 
     public func fileName(_ s: Source, _ l: Look) -> String {
-        "\(s.name)__\(l.name)" + (options.rehearsal ? ".REHEARSAL" : "") + ".jpg"
+        "\(s.name)__\(l.name)" + (options.aspect.map { "__\($0.fileTag)" } ?? "") + (options.rehearsal ? ".REHEARSAL" : "") + ".jpg"
     }
 
     /// Done, to do, or in the way, from `develop.json` and the files on disk. Reads the whole file when its record and
@@ -190,8 +221,9 @@ public struct DevelopBatch: Sendable {
         return .done
     }
 
-    /// What made a file: the RAF (path and size), the recipe's settings, the layout and the D183 value. Throws when the
-    /// settings can't be encoded (a non-finite number), so two such recipes never share a fingerprint.
+    /// What made a file: the RAF (path and size), the recipe's settings, the layout, the D183 value and the aspect ratio.
+    /// Without an aspect ratio the key has no `aspect` entry at all, so fingerprints from before `--aspect` still match.
+    /// Throws when the settings can't be encoded (a non-finite number), so two such recipes never share a fingerprint.
     public func fingerprint(_ job: Job) throws -> String {
         struct Key: Encodable {
             var raf: String
@@ -200,9 +232,11 @@ public struct DevelopBatch: Sendable {
             var layout: D185Layout
             var start: Int
             var rehearsal: Bool
+            var aspect: String?
         }
         let key = Key(raf: job.source.url.standardizedFileURL.path, rafBytes: job.source.bytes, settings: job.look.settings,
-                      layout: options.layout, start: options.start.rawValue, rehearsal: options.rehearsal)
+                      layout: options.layout, start: options.start.rawValue, rehearsal: options.rehearsal,
+                      aspect: options.aspect?.rawValue)
         return Self.hex(SHA256.hash(data: try Self.canonicalJSON(key)))
     }
 
@@ -319,14 +353,23 @@ public struct DevelopBatch: Sendable {
             for job in pending {
                 if Task.isCancelled { summary.stopped = .cancelled; break sources }
                 // Shielded: stopping mid-render would leave the render in the camera and the next one would find it.
-                let (look, layout, start) = (job.look.settings, options.layout, options.start)
-                let r = await Task { try await converter.render(look, layout: layout, start: start) }.result
+                var look = job.look.settings
+                if let aspect = options.aspect { look.imageSize = aspect.imageSize }
+                let (layout, start) = (options.layout, options.start)
+                let r = await Task { [look] in try await converter.render(look, layout: layout, start: start) }.result
                 switch r {
                 case .success(let (result, _)):
                     guard result.kind == .jpeg else {
                         todoLeft -= 1
                         renderedTime = FujiRawConverter.ms(renderClock!, until: .now)
                         report(job, .failed("the camera returned \(result.kind.rawValue.uppercased()), not JPEG; nothing written"))
+                        continue
+                    }
+                    let size = JPEGSize.of(result.data)
+                    if let aspect = options.aspect, let bad = Self.aspectProblem(size, aspect, model: job.source.model ?? "") {
+                        todoLeft -= 1
+                        renderedTime = FujiRawConverter.ms(renderClock!, until: .now)
+                        report(job, .failed(bad + "; nothing written"))
                         continue
                     }
                     do {
@@ -337,7 +380,6 @@ public struct DevelopBatch: Sendable {
                     }
                     todoLeft -= 1
                     renderedTime = FujiRawConverter.ms(renderClock!, until: .now)
-                    let size = JPEGSize.of(result.data)
                     report(job, .rendered(bytes: result.data.count, width: size?.width, height: size?.height), ms: result.totalMs)
                 case .failure(let e as RawConvError) where !e.isWedge:
                     todoLeft -= 1
@@ -380,13 +422,26 @@ public struct DevelopBatch: Sendable {
         manifest.files[job.file] = Manifest.Record(
             raf: job.source.url.standardizedFileURL.path, recipe: job.look.label, fingerprint: fp,
             bytes: data.count, sha256: Self.hex(SHA256.hash(data: data)),
-            startValue: options.start.rawValue, rehearsal: options.rehearsal)
+            startValue: options.start.rawValue, rehearsal: options.rehearsal, aspect: options.aspect?.rawValue)
         try manifest.write(to: out)
         try checkpoint(.recorded)
         guard rename(partial.path, final.path) == 0 else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: final.path])
         }
         try checkpoint(.renamed)
+    }
+
+    /// Why a JPEG of `size` isn't the full-size `aspect` render `model` was seen to make; nil when it is. Either way up:
+    /// a vertical RAF came back with the pixels lying and EXIF orientation 8, but the other way would be as good.
+    static func aspectProblem(_ size: (width: Int, height: Int)?, _ aspect: RenderAspect, model: String) -> String? {
+        guard let size else { return "the camera's JPEG has no readable size, so the \(aspect.rawValue) crop can't be checked" }
+        guard let want = RenderAspect.verifiedSize(aspect, model: model) else {
+            return "no \(aspect.rawValue) size is known for \(model), so the crop can't be checked"
+        }
+        if (size.width, size.height) == want || (size.height, size.width) == want { return nil }
+        let got = "the camera returned \(size.width)×\(size.height)"
+        guard aspect.matches(width: size.width, height: size.height) else { return got + ", not \(aspect.rawValue)" }
+        return got + ": \(aspect.rawValue), but not the full size \(want.width)×\(want.height)"
     }
 
     static func describe(_ e: any Error) -> String {
@@ -463,9 +518,11 @@ public struct DevelopBatch: Sendable {
             var sha256: String
             var startValue: Int
             var rehearsal: Bool
+            /// "1:1"; absent when the shot's own ratio was kept (and in files written before `--aspect`).
+            var aspect: String?
 
             enum CodingKeys: String, CodingKey {
-                case raf, recipe, fingerprint, bytes, sha256, startValue = "start_value", rehearsal
+                case raf, recipe, fingerprint, bytes, sha256, startValue = "start_value", rehearsal, aspect
             }
         }
 

@@ -968,6 +968,23 @@ refuse anything that is not exactly an X100VI on 1.10, for USB writes and for th
   docs)`). On X-T3-era bodies the WB shift is stored per white-balance mode rather than per slot
   (`CITED fujifilm-ptp-recipes (CC BY 4.0 docs)`).
 
+**In-camera RAW conversion, image size on the GFX100S** (`fuji develop --aspect`): field 3 of the conversion profile
+(`D185`, image size) takes the X100VI codes for L, and with `D183` = 1 the camera crops the full-size render around the
+centre. On a GFX100S fw 2.13, one 4:3 RAF, the rest of the profile unchanged (`VERIFIED-HW 2026-12-13`):
+
+| Code | Ratio | JPEG |
+|---|---|---|
+| 14 | 4:3 | 11648×8736 |
+| 9 | 1:1 | 8736×8736 |
+| 16 | 5:4 | 10928×8736 |
+| 7 | 3:2 | 11648×7768 |
+| 8 | 16:9 | 11648×6552 |
+
+- A vertical RAF (`VERIFIED-HW 2026-12-13`, codes 14, 9, 7 and 8): the JPEG has the same pixel size, lying, with EXIF
+  orientation 8. 5:4 was not tried on it.
+- Code 6 gave 6192×6192, the medium square (`VERIFIED-HW 2026-12-13`); `fuji develop` asks only for L sizes and refuses
+  a JPEG that is not the size above (`CODE`). 65:24 and 7:6 have no known code.
+
 **Identity across transports** (one body, `VERIFIED-HW 2026-10-13`):
 
 - Over Bluetooth, the standard Model Number String reads an internal code (`FF230003`), not `X100VI`.
