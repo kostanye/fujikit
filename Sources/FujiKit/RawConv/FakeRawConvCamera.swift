@@ -31,6 +31,8 @@ public actor FakeRawConvCamera: PTPTransport {
         public var rejectProfile: (@Sendable (Data) -> Bool)?
         /// Answer these opcodes with OperationNotSupported.
         public var refuseOps: Set<UInt16> = []
+        /// Keep each uploaded RAF in `commands`. Off for long rehearsals, so memory doesn't grow with every photo.
+        public var recordsUploads = true
 
         public init() {}
     }
@@ -70,7 +72,8 @@ public actor FakeRawConvCamera: PTPTransport {
     public func close() async { closed = true }
 
     public func transact(_ op: UInt16, params: [UInt32], dataOut: Data?, timeout: Duration?) async throws -> PTPResult {
-        commands.append(Command(op: op, params: params, dataOut: dataOut))
+        let kept = op == FujiRawConverter.Op.sendObject2 && !config.recordsUploads ? nil : dataOut
+        commands.append(Command(op: op, params: params, dataOut: kept))
         if config.timeoutOn == op { throw CameraError.timeout(String(format: "PTP 0x%04X after %@", op, String(describing: timeout ?? .seconds(10)))) }
         if config.refuseOps.contains(op) { return PTPResult(code: PTP.Response.operationNotSupported) }
         switch op {
