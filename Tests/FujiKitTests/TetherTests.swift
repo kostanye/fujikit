@@ -52,6 +52,17 @@ struct TetherTests {
         await expectReleased(fake)
     }
 
+    @Test("Focus status 4, as a GFX 100S answers, and an unreadable connection mode don't stop the frame")
+    func otherAnswers() async throws {
+        let (tether, fake) = try await connected { $0.focus = [1, 4]; $0.usbMode = nil }
+        try await withFolder { out in
+            let frame = try await tether.shoot { try out.store($0) }
+            #expect(frame.saved.count == 2)
+        }
+        #expect(await fake.framesShot == 1)
+        await expectReleased(fake)
+    }
+
     @Test("Failed focus: no picture, button let go, control returned")
     func focusFails() async throws {
         let (tether, fake) = try await connected { $0.focus = [1, 3] }

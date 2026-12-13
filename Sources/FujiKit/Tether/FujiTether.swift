@@ -6,7 +6,7 @@
 //   1016 D207 = 2                     the computer has control
 //   1007 GetObjectHandles             what is in the camera already (never touched)
 //   1016 D208 = 0x0200, 100E          half press
-//   1015 D209 until it isn't 1        2 focused, 3 failed
+//   1015 D209 until it isn't 1        2 focused, 3 failed; a GFX 100S answered 4 and the frame was in focus
 //   1016 D208 = 0x0304, 100E          full press, then let the half press go
 //   1007 until new handles appear     a RAW + JPEG frame is two objects
 //   1008 / 1009 / 100B                per file: info, bytes, delete
@@ -146,7 +146,8 @@ public actor FujiTether {
         do { try await transport.open(timeout: timeout) } catch CameraError.noCamera { throw TetherError.noCamera }
         let info = try await send("its device info", PTP.Op.getDeviceInfo)
         deviceInfo = try PTPDeviceInfo(parsing: info.data)
-        // The GFX 100S doesn't answer D16E in tether mode, so only a readable, different value is a verdict.
+        // A GFX 100S in tether mode answered D16E = 5 to us, but DevicePropNotSupported to libgphoto2, so only a
+        // readable, different value is a verdict.
         let d16e = try await transport.command(PTP.Op.getDevicePropValue, [UInt32(LiveProps.usbMode.code)], timeout: timing.command)
         if d16e.isOK, d16e.data.count >= 2 {
             let mode = LE.u16([UInt8](d16e.data), 0)
@@ -189,7 +190,6 @@ public actor FujiTether {
         halfPressed = true   // set first: if the answer is lost, the button must still be let go
         try await press(LiveRelease.halfPress, "the half press")
         try await waitForFocus()
-        log("focused; shooting")
         try await press(LiveRelease.fullPressReleaseHalf, "the shutter release")
         halfPressed = false
 
@@ -228,10 +228,16 @@ public actor FujiTether {
             let r = try await transport.command(PTP.Op.getDevicePropValue, [UInt32(LiveProps.afStatus.code)], timeout: timing.command)
             if r.code != PTP.Response.deviceBusy {
                 // A body that doesn't report focus: go on, as with manual focus.
-                guard r.isOK, r.data.count >= 2 else { return }
+                guard r.isOK, r.data.count >= 2 else {
+                    log("the camera doesn't report focus; shooting")
+                    return
+                }
                 let status = LE.u16([UInt8](r.data), 0)
                 if status == 3 { throw TetherError.focusFailed }
-                if status != 1 { return }
+                if status != 1 {
+                    log(status == 2 ? "focused; shooting" : "focusing ended with status \(status); shooting")
+                    return
+                }
             }
             if ContinuousClock.now >= deadline { throw TetherError.focusTimeout }
             try await Task.sleep(for: timing.poll)
