@@ -132,15 +132,18 @@ public actor FujiRawConverter {
         public var downloadTimeout: Duration
         /// Everything else.
         public var commandTimeout: Duration
+        /// Between repeats of a call the camera answered DeviceBusy (repeated for up to `renderTimeout`).
+        public var busyRetryInterval: Duration
 
         public init(pollInterval: Duration = .milliseconds(100), renderTimeout: Duration = .seconds(30),
                     uploadTimeout: Duration = .seconds(180), downloadTimeout: Duration = .seconds(60),
-                    commandTimeout: Duration = .seconds(10)) {
+                    commandTimeout: Duration = .seconds(10), busyRetryInterval: Duration = .milliseconds(400)) {
             self.pollInterval = pollInterval
             self.renderTimeout = renderTimeout
             self.uploadTimeout = uploadTimeout
             self.downloadTimeout = downloadTimeout
             self.commandTimeout = commandTimeout
+            self.busyRetryInterval = busyRetryInterval
         }
 
         public static let camera = Timing()
@@ -234,6 +237,8 @@ public actor FujiRawConverter {
     public private(set) var deviceInfo = PTPDeviceInfo()
     public private(set) var baseProfile: D185Profile?
     public private(set) var rafModel: String?
+    /// Set by `connect` once D16E has read 6; nothing is sent to the camera before that.
+    private var modeConfirmed = false
 
     public init(transport: any PTPTransport, timing: Timing = .camera, log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.transport = transport
@@ -243,10 +248,12 @@ public actor FujiRawConverter {
 
     // MARK: Session
 
-    /// Open the session, read DeviceInfo and the USB mode. Throws `CameraError.needsUSBMode` unless the camera is in
-    /// USB RAW CONV./BACKUP RESTORE (D16E = 6). Missing RAW-conversion codes in DeviceInfo are reported, not fatal.
+    /// Open the session, read DeviceInfo and the USB mode. Throws `CameraError.needsUSBMode` unless the camera says it
+    /// is in USB RAW CONV./BACKUP RESTORE (D16E = 6); a mode it won't tell is refused too. Missing RAW-conversion codes in
+    /// DeviceInfo are reported, not fatal.
     @discardableResult
     public func connect(timeout: Duration = .seconds(30)) async throws -> CameraInfo {
+        modeConfirmed = false
         try await transport.open(timeout: timeout)
         let info: PTPResult
         do {
@@ -255,11 +262,12 @@ public actor FujiRawConverter {
             throw CameraError.needsUSBMode("GetDeviceInfo failed: \(error)")
         }
         if info.isOK, let parsed = try? PTPDeviceInfo(parsing: info.data) { deviceInfo = parsed }
-        let mode = try await readU16(FujiProp.usbMode)
-        if let mode, mode != 6 {
+        let mode = try await readUSBMode()
+        guard mode == 6 else {
             let label = [5: "USB TETHER SHOOTING", 8: "webcam"][mode] ?? "mode \(mode)"
             throw CameraError.needsUSBMode("the camera is in \(label); RAW conversion needs USB RAW CONV./BACKUP RESTORE")
         }
+        modeConfirmed = true
         var identity: [String: String] = [:]
         for id in [FujiProp.tetherCondition, FujiProp.compatibilityCode] {
             if let r = try? await transport.command(PTP.Op.getDevicePropValue, [UInt32(id)], timeout: timing.commandTimeout),
@@ -279,12 +287,12 @@ public actor FujiRawConverter {
             }
         }
         if !missing.isEmpty { log("DeviceInfo doesn't list \(missing.joined(separator: ", ")); trying anyway (macOS forwards unlisted codes)") }
-        if mode == nil { log("couldn't read the USB mode (D16E); assuming RAW CONV.") }
         return CameraInfo(model: deviceInfo.model, firmware: deviceInfo.deviceVersion, usbMode: mode, identity: identity,
                           notAdvertised: missing)
     }
 
     public func disconnect() async {
+        modeConfirmed = false
         await transport.close()
     }
 
@@ -318,6 +326,9 @@ public actor FujiRawConverter {
 
     /// Upload a RAF (900C + 900D) and read the base profile. Call once per photo; then `render` as many looks as you like.
     public func loadRaf(data: Data) async throws -> LoadResult {
+        guard modeConfirmed else {
+            throw CameraError.needsUSBMode("the USB mode hasn't been confirmed; connect first")
+        }
         guard let model = RAFHeader.model(data) else { throw RawConvError.notRAF("no FUJIFILMCCD-RAW header") }
         let cam = deviceInfo.model
         if !cam.isEmpty, !model.isEmpty, cam.uppercased() != model.uppercased() {
@@ -471,10 +482,24 @@ public actor FujiRawConverter {
         return (0..<min(n, (b.count - 4) / 4)).map { LE.u32(b, 4 + $0 * 4) }
     }
 
-    private func readU16(_ id: UInt16) async throws -> Int? {
-        guard let r = try? await transport.command(PTP.Op.getDevicePropValue, [UInt32(id)], timeout: timing.commandTimeout),
-              r.isOK, r.data.count >= 2 else { return nil }
-        return Int(LE.u16([UInt8](r.data), 0))
+    /// D16E. DeviceBusy is asked again; any answer that isn't a mode is a refusal, never "assume RAW CONV.": a GFX100S in
+    /// USB CARD READER answers DevicePropNotSupported here and would then be sent a RAF (iPhone probe, 13.12.2026).
+    private func readUSBMode() async throws -> Int {
+        let r = try await checked("reading the USB mode (D16E)") {
+            try await transport.command(PTP.Op.getDevicePropValue, [UInt32(FujiProp.usbMode)], timeout: timing.commandTimeout)
+        }
+        let set = "set CONNECTION MODE to USB RAW CONV./BACKUP RESTORE"
+        switch r.code {
+        case PTP.Response.ok where r.data.count >= 2:
+            return Int(LE.u16([UInt8](r.data), 0))
+        case PTP.Response.ok:
+            throw CameraError.needsUSBMode("its USB mode (D16E) came back \(r.data.count) byte(s) long; \(set)")
+        case PTP.Response.devicePropNotSupported:
+            throw CameraError.needsUSBMode(
+                "the camera doesn't report a USB mode (D16E: DevicePropNotSupported), as in USB CARD READER; \(set)")
+        default:
+            throw CameraError.needsUSBMode("couldn't read the USB mode (D16E: \(PTP.Response.name(r.code))); \(set)")
+        }
     }
 
     private func requireOK(_ r: PTPResult, _ what: String, hint: String) throws {
@@ -493,7 +518,7 @@ public actor FujiRawConverter {
             while retryBusy, r.code == PTP.Response.deviceBusy, ContinuousClock.now < t + timing.renderTimeout {
                 tries += 1
                 if tries == 1 { log("\(what): DeviceBusy, retrying") }
-                try await Task.sleep(for: .milliseconds(400))
+                try await Task.sleep(for: timing.busyRetryInterval)
                 r = try await body()
             }
             if tries > 0 { log("\(what): \(PTP.Response.name(r.code)) after \(tries) busy retries") }
