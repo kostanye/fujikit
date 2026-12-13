@@ -9,6 +9,20 @@ public actor FakeTetherCamera: PTPTransport {
         /// What D16E answers. Nil = DevicePropNotSupported.
         public var usbMode: Int? = 5
         public var offersCapture = true
+        /// What D037 answers: 1 = P/S/A/M, 2 = C1 … 7 = C6. Nil = DevicePropNotSupported.
+        public var dial: Data? = PTPPack.u16(1)
+        /// The shooting settings. The defaults are what a GFX 100S reported.
+        public var settings: [UInt16: Data] = FakeTetherCamera.sampleSettings()
+        /// Accept a write to this property, but don't change it.
+        public var ignoreWrite: UInt16?
+        /// Refuse every write to this property.
+        public var refuseWrite: UInt16?
+        /// Refuse every write to this property once a frame has been shot.
+        public var lockAfterFrame: UInt16?
+        /// A write to the key also sets another property, as one setting can move another on a real body.
+        public var alsoSets: [UInt16: (code: UInt16, value: Data)] = [:]
+        /// Answer DeviceBusy this many times to reads of this property.
+        public var busyReads: [UInt16: Int] = [:]
         /// D209 answers after a half press, the last one repeating.
         public var focus: [UInt16] = [1, 1, 2]
         /// The files one release makes.
@@ -39,7 +53,21 @@ public actor FakeTetherCamera: PTPTransport {
         public init() {}
     }
 
+    /// ISO auto 1, f/1.7, 1/250, +0.3 EV, and a Classic Chrome look.
+    public static func sampleSettings() -> [UInt16: Data] {
+        [0x500E: PTPPack.u16(3), 0x500F: PTPPack.u32(0xFFFF_FFFF), 0x5007: PTPPack.u16(170), 0x500D: PTPPack.u32(3906),
+         0x5010: PTPPack.i16(333), 0xD001: PTPPack.u16(11), 0xD02E: PTPPack.u16(0), 0xD007: PTPPack.u16(400),
+         0xD023: PTPPack.u16(2), 0xD029: PTPPack.u16(3), 0xD030: PTPPack.u16(2), 0xD189: PTPPack.u16(1), 0x5005: PTPPack.u16(2),
+         0xD017: PTPPack.u16(10000), 0xD00B: PTPPack.i16(2), 0xD00C: PTPPack.i16(-4), 0xD320: PTPPack.i16(-10),
+         0xD321: PTPPack.i16(-10), 0xD008: PTPPack.i16(20), 0x5015: PTPPack.i16(-20), 0xD01C: PTPPack.u16(0x8000),
+         0xD032: PTPPack.i16(0), 0xD104: PTPPack.i16(0), 0xD031: PTPPack.i16(0)]
+    }
+
     public private(set) var config: Config
+    /// Settings writes the camera answered OK, in order (ignored ones too).
+    public private(set) var settingWrites: [UInt16] = []
+    /// The settings at the moment of each frame.
+    public private(set) var shotWith: [[UInt16: Data]] = []
     /// D207 as it is now. 1 = the camera's own buttons work.
     public private(set) var priority: UInt16 = 1
     public private(set) var halfPressed = false
@@ -130,23 +158,41 @@ public actor FakeTetherCamera: PTPTransport {
     private func ok(_ d: Data = Data()) -> PTPResult { PTPResult(code: PTP.Response.ok, data: Data(d)) }
 
     private func read(_ code: UInt16) -> PTPResult {
+        if let n = config.busyReads[code], n > 0 { config.busyReads[code] = n - 1; return PTPResult(code: PTP.Response.deviceBusy) }
         switch code {
         case LiveProps.usbMode.code:
             return config.usbMode.map { ok(PTPPack.u16($0)) } ?? PTPResult(code: PTP.Response.devicePropNotSupported)
-        case LiveProps.shutterSpeed.code:
-            var d = Data()
-            d.appendLE32(3906)
-            return ok(d)
+        case LiveProps.shootingMode.code: return config.dial.map { ok($0) } ?? PTPResult(code: PTP.Response.devicePropNotSupported)
         case LiveProps.priorityMode.code: return ok(PTPPack.u16(Int(priority)))
         case LiveProps.afStatus.code:
             let now = focusLeft.first ?? 2
             if focusLeft.count > 1 { focusLeft.removeFirst() }
             return ok(PTPPack.u16(Int(now)))
-        default: return PTPResult(code: PTP.Response.devicePropNotSupported)
+        default:
+            return config.settings[code].map { ok($0) } ?? PTPResult(code: PTP.Response.devicePropNotSupported)
         }
     }
 
+    /// The gates that matter for the order: Kelvin needs white balance on Kelvin, DR400 needs ISO 400 or automatic.
+    private func writeSetting(_ code: UInt16, _ b: [UInt8]) -> PTPResult {
+        let refused = PTPResult(code: PTP.Response.invalidDevicePropValue)
+        guard priority == LivePriority.pc.rawValue else { return PTPResult(code: PTP.Response.accessDenied) }
+        guard config.settings[code]?.count == b.count, config.refuseWrite != code else { return refused }
+        if framesShot > 0, config.lockAfterFrame == code { return refused }
+        func u16(_ c: UInt16) -> Int { Int(LE.u16([UInt8](config.settings[c] ?? Data(count: 2)), 0)) }
+        if code == LiveProps.colorTemperature.code, u16(LiveProps.whiteBalance.code) != Int(LiveWB.kelvin.rawValue) { return refused }
+        let iso = Int(Int32(bitPattern: LE.u32([UInt8](config.settings[LiveProps.sensitivity.code] ?? Data(count: 4)), 0)))
+        if code == LiveProps.dynamicRange.code, LE.u16(b, 0) == 400, iso > 0, iso < 400 { return refused }
+        if code == LiveProps.sensitivity.code, u16(LiveProps.dynamicRange.code) == 400,
+           (1..<400).contains(Int(Int32(bitPattern: LE.u32(b, 0)))) { return refused }
+        if config.ignoreWrite != code { config.settings[code] = Data(b) }
+        if let also = config.alsoSets[code] { config.settings[also.code] = also.value }
+        settingWrites.append(code)
+        return ok()
+    }
+
     private func write(_ code: UInt16, _ b: [UInt8]) -> PTPResult {
+        if ShootSettings.codes.contains(code) { return writeSetting(code, b) }
         guard b.count == 2 else { return PTPResult(code: PTP.Response.invalidDevicePropValue) }
         switch code {
         case LiveProps.priorityMode.code: priority = LE.u16(b, 0)
@@ -168,6 +214,7 @@ public actor FakeTetherCamera: PTPTransport {
             guard halfPressed, focusLeft.last == 2 || focusLeft.last == 4 else { return PTPResult(code: PTP.Response.generalError) }
             halfPressed = false
             framesShot += 1
+            shotWith.append(config.settings)
             for (i, f) in config.files.enumerated() {
                 coming.append((polls: config.pollsPerFile * (i + 1), handle: nextHandle, name: f.name, data: f.data))
                 nextHandle += 1

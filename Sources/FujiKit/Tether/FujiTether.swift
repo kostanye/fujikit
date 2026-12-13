@@ -4,12 +4,14 @@
 // Sequence, as libgphoto2 drives Fujifilm bodies (`CITED libgphoto2 (LGPL-2.1)`; described here, no code taken):
 //
 //   1016 D207 = 2                     the computer has control
+//   1016 …                            settings for this frame, if any: each old value read first, each new one read back
 //   1007 GetObjectHandles             what is in the camera already (never touched; no answer = no picture)
 //   1016 D208 = 0x0200, 100E          half press
 //   1015 D209 until it isn't 1        2 focused, 3 failed; a GFX 100S answered 4 and the frame was in focus
 //   1016 D208 = 0x0304, 100E          full press, then let the half press go
 //   1007 until new handles appear     a RAW + JPEG frame is two objects; DeviceBusy = still writing
 //   1008 / 1009 / 100B                per file: info, bytes, delete
+//   1016 …                            the old settings again, also after an error or a cancel
 //   1016 D207 = 1                     the camera has control again, also after an error
 //
 // Differences on purpose: control always goes back to the camera; a file is deleted from the camera only after the
@@ -22,6 +24,12 @@ public enum TetherError: Error, CustomStringConvertible, Equatable, Sendable {
     case refused(String, code: UInt16)
     case focusFailed
     case focusTimeout
+    /// The mode dial is on C1…: changing the live settings there could change the saved slot.
+    case onCustomSlot(Int)
+    /// The camera didn't take these settings, or couldn't say. No picture was taken.
+    case settingsRefused([String])
+    /// The frame failed (`after`), and these settings couldn't be put back either.
+    case settingsNotRestored([String], after: String)
     /// The shutter command was accepted, but no file appeared.
     case noFile(waited: Duration)
     /// Some files didn't make it. They are still in the camera.
@@ -36,6 +44,11 @@ public enum TetherError: Error, CustomStringConvertible, Equatable, Sendable {
         case .refused(let what, let code): "The camera refused \(what) (\(PTP.Response.name(code)))."
         case .focusFailed: "The camera couldn't focus, so no picture was taken. Aim at something with contrast, or switch to manual focus."
         case .focusTimeout: "The camera didn't finish focusing in time, so no picture was taken."
+        case .onCustomSlot(let n):
+            "The mode dial is on C\(n). Changing settings there could change the saved slot, so nothing was changed and no picture was taken. Turn the dial to P, S, A or M."
+        case .settingsRefused(let why): "No picture was taken, because the camera didn't take these settings: \(why.joined(separator: "; "))."
+        case .settingsNotRestored(let what, let after):
+            "\(after) These settings are NOT back; set them on the camera: \(what.joined(separator: "; "))."
         case .noFile(let t): "The shutter command was accepted, but no new file appeared in \(t). If the camera did shoot, the picture is still in the camera."
         case .incomplete(let saved, let failed):
             "Not every file arrived. Still in the camera (don't switch it off): \(failed.joined(separator: "; ")). Saved: "
@@ -120,6 +133,8 @@ public actor FujiTether {
         public var saved: [Saved]
         /// Files that were in the camera before this frame. Not touched.
         public var alreadyThere: Int
+        /// Settings that couldn't be put back, in words. Empty = the camera's settings are as they were.
+        public var notRestored: [String] = []
     }
 
     /// The live view picture that bodies list permanently; it is not a photo.
@@ -134,6 +149,10 @@ public actor FujiTether {
     private let log: @Sendable (String) -> Void
     public private(set) var deviceInfo = PTPDeviceInfo()
     private var halfPressed = false
+    private var shooting = false
+    /// Old values of what this frame changed, in the order it was changed.
+    private var undo: [PropWrite] = []
+    private var notRestored: [String] = []
     private var builtInMemory: [UInt32: Bool] = [:]
 
     public init(transport: any PTPTransport, timing: Timing = .camera, log: @escaping @Sendable (String) -> Void = { _ in }) {
@@ -183,21 +202,42 @@ public actor FujiTether {
 
     /// Focus, shoot, and hand every file of the frame to `store`, which must return only once the file is safely on disk.
     /// After that the file is deleted from the camera's built-in memory, unless `keepInCamera`.
-    public func shoot(keepInCamera: Bool = false, store: @Sendable (File) async throws -> URL) async throws -> Frame {
+    /// `settings` (from `ShootSettings.writes()`) apply to this frame only: the old values are put back after it, after an
+    /// error, and after a cancel. If the camera doesn't take one of them, there is no frame. With settings, a mode dial
+    /// that isn't clearly on P, S, A or M stops everything before the first write.
+    public func shoot(settings: [PropWrite] = [], keepInCamera: Bool = false,
+                      store: @Sendable (File) async throws -> URL) async throws -> Frame {
+        let foreign = settings.filter { !ShootSettings.codes.contains($0.propID) }
+        guard foreign.isEmpty else {
+            throw CameraError.invalid("not a shooting setting: " + foreign.map { LiveHex.code($0.propID) }.joined(separator: " "))
+        }
+        // The undo list belongs to one frame; a second call while it runs would mix them up.
+        guard !shooting else { throw CameraError.invalid("a frame is already being taken") }
+        shooting = true
+        defer { shooting = false }
+        undo = []
+        notRestored = []
+        if !settings.isEmpty { try await requireDialOffCustomSlot() }
         do {
-            let frame = try await takeFrame(keepInCamera: keepInCamera, store: store)
+            var frame = try await takeFrame(settings: settings, keepInCamera: keepInCamera, store: store)
             await giveBack()
+            frame.notRestored = notRestored
             return frame
         } catch {
             await giveBack()
+            guard notRestored.isEmpty else {
+                let after = error is CancellationError ? "Stopped." : "\(error)"
+                throw TetherError.settingsNotRestored(notRestored, after: after)
+            }
             throw error
         }
     }
 
-    private func takeFrame(keepInCamera: Bool, store: @Sendable (File) async throws -> URL) async throws -> Frame {
+    private func takeFrame(settings: [PropWrite], keepInCamera: Bool, store: @Sendable (File) async throws -> URL) async throws -> Frame {
         if deviceInfo.properties.contains(LiveProps.priorityMode.code) {
             try await set(LiveProps.priorityMode, LivePriority.pc.rawValue, "to hand control to the computer (D207)")
         }
+        try await apply(settings)
         // Without this list, files already in the camera would pass for this frame's and be deleted.
         let listed = try await retrying("listing the files already in the camera") { try await listFiles() }
         guard listed.code != PTP.Response.deviceBusy else {
@@ -332,6 +372,7 @@ public actor FujiTether {
             halfPressed = false
             do { try await press(LiveRelease.releaseHalf, "letting the half press go") } catch { log("\(error)") }
         }
+        await putSettingsBack()
         guard deviceInfo.properties.contains(LiveProps.priorityMode.code) else { return }
         do {
             try await set(LiveProps.priorityMode, LivePriority.camera.rawValue, "to take control back (D207)")
@@ -340,7 +381,133 @@ public actor FujiTether {
         }
     }
 
+    // MARK: Settings
+
+    /// D037, with DeviceBusy asked again. A GFX 100S with C6's settings read 7 (`VERIFIED-HW 2026-12-13`); 1 = the dial's
+    /// own P/S/A/M state and 2…8 = C1…C7 is `HYPOTHESIS`. Whether a live change is saved into the slot depends on a menu
+    /// item (D307) whose values aren't confirmed, so anything but a plain 1 stops here, before anything is written.
+    private func requireDialOffCustomSlot() async throws {
+        let code = LiveProps.shootingMode.code
+        let r = try await read([code])
+        guard let d = r.values[code] else {
+            let why = r.refused[code].map { PTP.Response.name($0) } ?? "no answer"
+            throw TetherError.settingsRefused(["the camera didn't say whether its mode dial is on a custom slot (D037: \(why))"])
+        }
+        guard d.count == 2 else {
+            throw TetherError.settingsRefused(["the camera's mode dial state (D037) is unreadable: \(d.hexString)"])
+        }
+        let v = Int(LE.u16([UInt8](d), 0))
+        if (2...8).contains(v) { throw TetherError.onCustomSlot(v - 1) }
+        guard v == 1 else {
+            throw TetherError.settingsRefused(["the camera's mode dial is in a state this program doesn't know (D037 = \(v))"])
+        }
+    }
+
+    private func apply(_ settings: [PropWrite]) async throws {
+        guard !settings.isEmpty else { return }
+        let old = try await read(settings.map(\.propID))
+        let unreadable = settings.filter { old.values[$0.propID] == nil }
+        guard unreadable.isEmpty else {
+            // Without the old value there is no way back.
+            throw TetherError.settingsRefused(unreadable.map { "\(LiveProbe.label($0.propID)) can't be read" })
+        }
+        // One setting can block another until it has changed itself (a low ISO and DR400), so what is refused gets
+        // another turn as long as something else went through.
+        var waiting = settings.filter { w in old.values[w.propID].map { !LiveLook.sameValue(w.propID, $0, w.bytes) } ?? false }
+        while !waiting.isEmpty {
+            var refused: [(write: PropWrite, why: String)] = []
+            for w in waiting {
+                guard let was = old.values[w.propID] else { continue }
+                // Noted before the write: if its answer is lost, the setting may have changed all the same.
+                if !undo.contains(where: { $0.propID == w.propID }) {
+                    undo.append(PropWrite(propID: w.propID, bytes: Self.writable(w.propID, was)))
+                }
+                if let why = try await write(w) {
+                    refused.append((w, why))
+                } else {
+                    log("\(LiveProbe.label(w.propID)): \(LiveProbe.describe(w.propID, was)) → \(LiveProbe.describe(w.propID, w.bytes))")
+                }
+            }
+            if refused.count == waiting.count { throw TetherError.settingsRefused(refused.map(\.why)) }
+            waiting = refused.map(\.write)
+        }
+        // A later setting can move an earlier one: every one is read again just before the shutter.
+        let now = try await read(settings.map(\.propID))
+        let moved = settings.compactMap { Self.mismatch($0, now.values[$0.propID]) }
+        guard moved.isEmpty else { throw TetherError.settingsRefused(moved) }
+    }
+
+    /// Newest change first (Kelvin before white balance, dynamic range before ISO), and again while something differs:
+    /// one setting can block another until it is back itself. What still differs ends up in `notRestored`.
+    private func putSettingsBack() async {
+        guard !undo.isEmpty else { return }
+        let back = Array(undo.reversed())
+        undo = []
+        var wrong: [String] = []
+        var linkLost = false
+        for _ in 0..<3 where !linkLost {
+            wrong = []
+            for w in back {
+                do {
+                    let now = try await read([w.propID]).values[w.propID]
+                    if let now, LiveLook.sameValue(w.propID, now, w.bytes) { continue }
+                    if let problem = try await write(w) { wrong.append(problem) }
+                } catch {
+                    wrong.append("\(LiveProbe.label(w.propID)) should be \(LiveProbe.describe(w.propID, w.bytes)): \(error)")
+                    if let e = error as? CameraError, e.isLinkFailure { linkLost = true; break }
+                }
+            }
+            if wrong.isEmpty {
+                let now = try? await read(back.map(\.propID))
+                wrong = back.compactMap { Self.mismatch($0, now?.values[$0.propID]) }
+            }
+            if wrong.isEmpty { log("settings put back"); return }
+        }
+        notRestored = wrong
+        log("NOT put back: \(wrong.joined(separator: "; "))")
+    }
+
+    /// Nil when the camera took it. The read-back may lag the write, so it gets a few tries.
+    private func write(_ w: PropWrite) async throws -> String? {
+        let r = try await retrying(LiveProbe.label(w.propID)) {
+            try await transport.command(PTP.Op.setDevicePropValue, [UInt32(w.propID)], sending: w.bytes, timeout: timing.command)
+        }
+        guard r.isOK else { return LiveLook.refusalHint(w.propID, response: r.code) }
+        var problem: String?
+        for attempt in 0..<5 {
+            if attempt > 0 { try await clock.sleep(for: timing.poll) }
+            problem = Self.mismatch(w, try await read([w.propID]).values[w.propID])
+            if problem == nil { break }
+        }
+        return problem
+    }
+
+    private static func mismatch(_ w: PropWrite, _ now: Data?) -> String? {
+        if let now, LiveLook.sameValue(w.propID, now, w.bytes) { return nil }
+        let is_ = now.map { LiveProbe.describe(w.propID, $0) } ?? "unreadable"
+        return "\(LiveProbe.label(w.propID)) is \(is_), not \(LiveProbe.describe(w.propID, w.bytes))"
+    }
+
+    /// Grain Off reads 6 or 7 but is written as 1.
+    private static func writable(_ code: UInt16, _ d: Data) -> Data {
+        guard code == LiveProps.grain.code, let v = try? LiveCodec.decode(d, as: .uint16), let g = LiveGrain(wire: v) else { return d }
+        return g.bytes
+    }
+
     // MARK: Wire
+
+    /// Reads properties, asking again while the camera is busy; changes nothing. A property still busy after that is in
+    /// `refused` with DeviceBusy, never in `values`.
+    public func read(_ codes: [UInt16]) async throws -> LiveReadResult {
+        var out = LiveReadResult(order: codes)
+        for c in codes {
+            let r = try await retrying("reading \(LiveHex.code(c))") {
+                try await transport.command(PTP.Op.getDevicePropValue, [UInt32(c)], timeout: timing.command)
+            }
+            if r.isOK, !r.data.isEmpty { out.values[c] = r.data } else { out.refused[c] = r.code }
+        }
+        return out
+    }
 
     private func listFiles() async throws -> PTPResult {
         try await transport.command(PTP.Op.getObjectHandles, [0xFFFF_FFFF, 0, 0], timeout: timing.command)
