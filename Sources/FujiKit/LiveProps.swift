@@ -359,6 +359,7 @@ public enum LiveCodec {
         case LiveProps.dynamicRange.code: return named(LiveDR(rawValue: UInt16(truncatingIfNeeded: v))?.label)
         case LiveProps.dRangePriority.code: return named(LiveDRangePriority(rawValue: UInt16(truncatingIfNeeded: v))?.label)
         case LiveProps.grain.code: return named(LiveGrain(wire: v)?.label)
+        case LiveProps.imageQuality.code: return named(LiveImageQuality(rawValue: UInt16(truncatingIfNeeded: v))?.label)
         case LiveProps.colorChrome.code, LiveProps.colorChromeFxBlue.code, LiveProps.smoothSkin.code:
             return named(LiveEffect(rawValue: UInt16(truncatingIfNeeded: v))?.label)
         case LiveProps.noiseReduction.code: return named(LiveTone.decodeNR(v).map { String(format: "%+d", $0) })
@@ -544,8 +545,26 @@ public enum LiveEffect: UInt16, LiveEnum {
     }
 }
 
+/// D018 image quality, the values in its catalog note. Read only here: nothing in FujiKit writes it.
+/// A GFX 100S read 6, and a frame then gave one JPEG (`VERIFIED-HW 2026-12-13`).
+public enum LiveImageQuality: UInt16, LiveEnum {
+    case raw = 1, fine = 2, normal = 3, rawFine = 4, rawNormal = 5, superFine = 6, rawSuperFine = 7
+
+    public var label: String {
+        switch self {
+        case .raw: "RAW"
+        case .fine: "FINE"
+        case .normal: "NORMAL"
+        case .rawFine: "RAW+FINE"
+        case .rawNormal: "RAW+NORMAL"
+        case .superFine: "SUPERFINE"
+        case .rawSuperFine: "RAW+SUPERFINE"
+        }
+    }
+}
+
 /// D023 grain. Write `.off` as 1; the camera keeps the last size and reads back 6 (Off, small) or 7 (Off, large).
-/// Never write 6 or 7.
+/// Never write 6 or 7: to get one of them back, write a grain of that size first, then 1.
 public enum LiveGrain: Sendable, Hashable {
     case off(large: Bool?)
     case weakSmall, strongSmall, weakLarge, strongLarge

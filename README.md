@@ -76,6 +76,8 @@ fuji develop ~/Pictures/shoot --recipe examples/recipes/street-chrome.json --out
 
 # Take one frame over USB and save its RAW and JPEG (bodies with USB TETHER SHOOTING AUTO; tried only on a GFX100S 2.13)
 fuji shoot --dest ~/Pictures/tether
+# The same with ISO 800 and f/4 for this one frame; the old settings go back afterwards (mode dial on P, S, A or M)
+fuji shoot --iso 800 --aperture 4 --dest ~/Pictures/tether
 
 # Inspect a FUJIFILMX-BACKUP .dat file offline (read-only)
 fuji settings-probe backup.dat

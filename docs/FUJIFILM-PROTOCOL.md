@@ -74,7 +74,7 @@ When a row carries two labels, each applies to the part it names.
 | USB PTP, CONNECTION MODE = **USB RAW CONV./BACKUP RESTORE** | Per-slot properties (C1–C7), live "current look" properties, whole settings-file download, in-camera RAW conversion | Yes, property by property | `VERIFIED-HW 2026-10-09`, `VERIFIED-HW 2026-10-15` |
 | USB PTP, same mode, settings-file upload | Whole-file restore (`SendObjectInfo` + `SendObject`) | Yes, whole file only | `VERIFIED-HW 2026-12-03`, `2026-12-04` on an X100VI fw 1.31: unchanged backup, edited slot files, and multi-slot coded sweeps accepted and read back (section 4.8); `CITED helios (MIT)` on an X-T5 |
 | USB, other modes | USB CARD READER, USB WEBCAM. The X100VI has no USB tether-shooting mode | No | `CITED FUJIFILM X100VI owner's manual` |
-| USB PTP, CONNECTION MODE = **USB TETHER SHOOTING AUTO** (not on the X100VI) | Focus, shutter release, and the new files from the camera's built-in memory (`fuji shoot`) | No: `D18C` answers DevicePropNotSupported | `VERIFIED-HW 2026-12-13` on a GFX100S fw 2.13, through ImageCaptureCore: two frames, RAF + JPEG each. `D16E` read 5. After the half press `D209` went 1, then 4 (meaning unknown; the frames were in focus) |
+| USB PTP, CONNECTION MODE = **USB TETHER SHOOTING AUTO** (not on the X100VI) | Focus, shutter release, and the new files from the camera's built-in memory (`fuji shoot`) | No: `D18C` answers DevicePropNotSupported | `VERIFIED-HW 2026-12-13` on a GFX100S fw 2.13, through ImageCaptureCore: two frames, RAF + JPEG each. `D16E` read 5. After the half press `D209` went 1, then 4 (meaning unknown; the frames were in focus). With the mode dial on A, `fuji shoot --show` read `D037` = 1 and `D307` = 1 (`VERIFIED-HW 2026-12-13`, read only). With the settings of C6 on the camera `D037` read 7 (`VERIFIED-HW 2026-12-13`; the dial position was not recorded). That 1 also covers P, S and M, and 2…7 = C1…C6, is `HYPOTHESIS`, so `fuji shoot` changes settings for a frame only when `D037` reads 1, before and again after taking control (`CODE`) |
 | Bluetooth LE | Registration, Wi-Fi launch, settings backup (download), settings restore (upload, whole file), time, location, shutter | Only by restoring an edited whole file | Backup and unchanged upload `VERIFIED-HW 2026-10-13`; one experimental C7 modification `VERIFIED-HW 2026-10-16`, restart unchecked; production writes blocked |
 | Wi-Fi PTP/IP, camera as access point | Image browsing and import; remote shooting and live view | No property path known | Gallery session `VERIFIED-HW 2026-10-15`; seven full-size JPEG downloads `VERIFIED-HW 2026-10-16`; remote mode `CITED libfuji (MIT)` |
 | Wireless tether, PC AutoSave | Camera joins a LAN; AutoSave reportedly removed from 2022 firmware | Untested | `CITED libfuji (MIT)` |
@@ -273,6 +273,8 @@ Other working orders exist and are reported to work on their bodies:
 | Grain Off | Writing `1` reads back as `6` or `7`. A byte-exact verifier reports a false failure for every Grain-Off look; ours accepts 1, 6 or 7 when 1 was written, nothing else | Our first verifier failed this way `VERIFIED-HW 2026-10-15`; fix `CODE`, then verified `VERIFIED-HW 2026-10-15` |
 | Why 6 or 7 | The settings file stores grain as separate strength and size bytes (section 4.3). Off keeps the previous size, so the read-back reports Off-Small or Off-Large | `HYPOTHESIS`, consistent with `VERIFIED-HW 2026-10-15` |
 | Never write 6 or 7 | Writing a 6/7 read-back value back was refused on an X-T5 | `CITED helios (MIT)` |
+| Off keeps the last size (GFX100S) | GFX100S fw 2.13, USB TETHER SHOOTING AUTO, dial on A: writing 7 was refused with `0x201C` (InvalidDevicePropValue), although the property description lists 1…7. Writing 2 (weak, small), then 1, read back 6; writing 4 (weak, large), then 1, read back 7 | `VERIFIED-HW 2026-12-13` |
+| Putting Off of a size back | `fuji shoot` puts an old 6 or 7 back by writing a weak grain of that size first when the camera holds the other size, then 1, and checks for the exact old value; a link lost between the two writes is reported as not put back | `CODE` |
 | DR Auto | `D190` reads `0xFFFF` for a DR-Auto look or while D-Range Priority is active | `CITED ctl0v0 (MIT)` (X100VI fw 1.32) |
 | Empty slot | An unset slot reads `0xFFFF` across the block | `CITED AlPeFe/fuji-ptp-core (no license stated)` |
 | Signedness | 2-byte values decode as signed for the i16 fields; mask unsigned fields with `0xFFFF` | `CODE` |
@@ -286,7 +288,7 @@ Other working orders exist and are reported to work on their bodies:
 | Does a USB slot write survive power-off? | Yes for the tested write: C7 written, camera switched off for about 5 s and on, all seven slots byte-identical by property read-back | `VERIFIED-HW 2026-10-15`. The AUTO UPDATE CUSTOM SETTING menu state was not recorded |
 | Do property writes reach the settings file? | Yes: files downloaded after USB slot writes contain the written values | `VERIFIED-HW 2026-10-09`, `VERIFIED-HW 2026-10-13` |
 | X-T5 "unsaved changes" flag | On an X-T5, slot writes with AUTO UPDATE CUSTOM SETTING off are left flagged unsaved | `CITED helios (MIT)`; not reproduced on the X100VI |
-| `D307` | Refused with `0x200A` in this USB mode | `VERIFIED-HW 2026-10-13`. Its meaning (AUTO UPDATE CUSTOM SETTING) is `HYPOTHESIS` |
+| `D307` | Refused with `0x200A` in this USB mode. In USB TETHER SHOOTING AUTO a GFX100S fw 2.13 read 1 | `VERIFIED-HW 2026-10-13`; GFX100S read `VERIFIED-HW 2026-12-13`. Its meaning (AUTO UPDATE CUSTOM SETTING), and what 1 stands for, is `HYPOTHESIS` |
 
 ### 2.9 Live look properties (current shooting state)
 
@@ -308,6 +310,12 @@ gate-aware undo: `CODE`.
 | | | | | `D1A3`, `D1A4` | `D34D`, `D00A` |
 
 Whether live changes persist across power-off, and whether they fold into a selected C slot: unknown.
+
+`D018` (image quality, live): on a GFX100S fw 2.13 in USB TETHER SHOOTING AUTO with the dial on A it read 6, and a
+frame then gave a single JPEG (`VERIFIED-HW 2026-12-13`, read only). That 6 means SUPERFINE follows the catalogue note
+(1 RAW, 2 FINE, 3 NORMAL, 4 RAW+FINE, 5 RAW+NORMAL, 6 SUPERFINE, 7 RAW+SUPERFINE), which is consistent with that frame;
+the other values are not checked on this body (`HYPOTHESIS`). `fuji shoot` only reads it: in `--show`, and to name the
+quality when a frame gives one file (`CODE`).
 
 ### 2.10 The settings file over USB
 

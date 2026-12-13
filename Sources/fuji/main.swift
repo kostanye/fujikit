@@ -181,7 +181,8 @@ enum CLI {
                                      apply a look to the CURRENT shooting state (live codes), C1–C7 untouched
           look-restore <snapshot.json> [--dry-run]
                                      undo look-live from its snapshot
-          shoot [--dest dir] [--keep-in-camera] [--rehearse]
+          shoot [--dest dir] [--keep-in-camera] [--iso N] [--aperture F] [--shutter S] [--ev E] [--recipe look.json]
+                [--show] [--dry-run] [--rehearse]
                                      take one frame over USB (USB TETHER SHOOTING AUTO) and save its RAW and JPEG
           settings-patch <in.dat> --out <out.dat> [--slot N --name "X"] [--set N:key=value] [--allow-hypothesis]
                                      OFFLINE: edit a settings backup, fix its checksum, check the round trip
