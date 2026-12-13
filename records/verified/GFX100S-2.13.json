@@ -1,0 +1,46 @@
+{
+  "backup_before_write" : true,
+  "backup_sha256" : "b09b2ff4db069f719fee4af94b17d6249abc2b85e75f11487b4d874e344d3a9a",
+  "checks" : {
+    "exact_restore" : {
+      "detail" : "C6 was put back from the session's backup; a final read of all 6 slots matched that backup byte for byte (names and every property). Re-confirmed after the restart check: C6 put back again and all 6 slots matched the backup byte for byte.",
+      "result" : "passed"
+    },
+    "readback" : {
+      "detail" : "Every written property and the name read back from a fresh C6 snapshot; only Grain Off may read 6 or 7 for a written 1. C6's other properties did not move.",
+      "result" : "passed"
+    },
+    "restart_persistence" : {
+      "detail" : "After the camera was switched off and on, C6 still held the test look exactly as written over USB (name and every property) and C1–C5 still matched the backup.",
+      "result" : "passed"
+    },
+    "write" : {
+      "detail" : "The test look \"DialIn Test\" went into C6 over USB: the name and all 16 properties were acknowledged, none refused or stepped down.",
+      "result" : "passed"
+    }
+  },
+  "date" : "2026-12-13",
+  "firmware" : "2.13",
+  "host" : "macOS 27.2.1",
+  "model" : "GFX100S",
+  "next" : "Check that it holds nothing private, then post it in an Add Camera issue at https://github.com/maam00/fujikit/issues/new?template=add_camera.yml (docs/COMPATIBILITY.md). This record authorizes nothing by itself.",
+  "not_covered" : [
+    "other bodies",
+    "values other than the test look",
+    "photographs",
+    "Bluetooth writes",
+    "Linux and Windows hosts"
+  ],
+  "operator" : "the camera's owner, running fuji qualify-usb with the camera attached",
+  "private_material" : "The raw backup holds the camera's serial and slot bytes; it stays with the owner and is not part of this record.",
+  "profile" : "GFX100S-2.13",
+  "result" : "qualified",
+  "schema_version" : "dialin.camera-hardware-evidence.v1",
+  "supervised" : true,
+  "target" : "C6",
+  "test_look" : "DialIn Test",
+  "tool" : "fuji qualify-usb",
+  "tool_version" : "0.2.6",
+  "transport" : "usb",
+  "verified_before_run" : true
+}

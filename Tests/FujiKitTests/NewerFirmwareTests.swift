@@ -70,7 +70,7 @@ struct NewerFirmwareTests {
     // MARK: USB write gate
 
     @Test func usbSlotWritesNeedVerifiedFirmware() throws {
-        #expect(CameraCompatibility.usbVerifiedFirmware == ["X100VI": ["1.10", "1.31"], "X-E5": ["1.12"]])
+        #expect(CameraCompatibility.usbVerifiedFirmware == ["X100VI": ["1.10", "1.31"], "X-E5": ["1.12"], "GFX100S": ["2.13"]])
         #expect(CameraCompatibility.usbWriteStatus(model: "FUJIFILM X100VI", firmware: "Ver1.10") == .verified)
         // X-E5: 1.12 only (#14, a native qualify-usb --full record with the restart check). Other X-E5 firmware stays read-only.
         // Every spelling the camera, a record or a user might use reaches the same entry (the key has a hyphen).

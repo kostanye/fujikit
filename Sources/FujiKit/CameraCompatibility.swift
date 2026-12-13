@@ -57,8 +57,8 @@ public enum CameraCompatibility {
     /// Firmware with verified USB slot writes, per model key (`modelKey`). Adding a firmware here is a reviewed change
     /// after a native `fuji qualify-usb` record (docs/COMPATIBILITY.md), never automatic.
     public static let usbVerifiedFirmware: [String: Set<String>] = ["X100VI": ["1.10", "1.31"], "X-E5": ["1.12"],
-        // GFX100S 2.13: slot block read, C6 written with `fuji set` and read back clean, other slots unchanged
-        // (2026-12-13, owner's camera). D18C is not listed in GetDeviceInfo; FujiCamera.connect probes it.
+        // GFX100S 2.13: records/verified/GFX100S-2.13.json, `fuji qualify-usb` on C6 with the restart check (2026-12-13,
+        // owner's camera). D18C is not listed in GetDeviceInfo; FujiCamera.connect probes it.
         "GFX100S": ["2.13"]]
 
     /// The verified firmware for a model, matched through `modelKey` on both sides: "X-E5" is keyed as written but
