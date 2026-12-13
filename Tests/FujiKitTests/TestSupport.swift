@@ -94,6 +94,11 @@ actor FakePTPCamera: PTPTransport {
     var slotCount = 7
     /// An X-E5 on 1.12 (issue #14): a slot with no name holds one null character (01 00 00), whatever empty form was sent.
     var emptyNameIsOneNull = false
+    /// Answer D18C even when `advertised` doesn't list it (GFX100S fw 2.13). Otherwise a read of D18C is refused.
+    var answersSlotCursor = false
+    /// Answer DeviceBusy to the next N reads / writes of a prop; nothing is stored while busy.
+    var busyReads: [UInt16: Int] = [:]
+    var busyWrites: [UInt16: Int] = [:]
     /// Refuse the next N selects of any slot (a glitch, not a missing slot).
     var refuseNextSelects = 0
     /// Hardware-observed conditional refusal: D19F cannot be written while a monochrome simulation is selected.
@@ -153,6 +158,11 @@ actor FakePTPCamera: PTPTransport {
             return PTPResult(code: PTP.Response.ok, data: info.encoded())
         case PTP.Op.getDevicePropValue:
             let id = UInt16(params[0])
+            if let n = busyReads[id], n > 0 {
+                busyReads[id] = n - 1
+                return PTPResult(code: PTP.Response.deviceBusy)
+            }
+            if id == FujiProp.slot, answersSlotCursor { return PTPResult(code: PTP.Response.ok, data: PTPPack.u16(selected)) }
             if rejectReadProps.contains(id) { return PTPResult(code: PTP.Response.devicePropNotSupported) }
             if id == FujiProp.name { eventLog?.append("readname \(selected)") }
             if let v = readBackOverride[id], value(id) != nil { return PTPResult(code: PTP.Response.ok, data: v) }
@@ -162,6 +172,10 @@ actor FakePTPCamera: PTPTransport {
             let id = UInt16(params[0])
             let bytes = dataOut ?? Data()
             if let n = disconnectOnWrite, writes.count == n { throw CameraError.disconnected("camera unplugged") }
+            if let n = busyWrites[id], n > 0 {
+                busyWrites[id] = n - 1
+                return PTPResult(code: PTP.Response.deviceBusy)
+            }
             if id == FujiProp.slot {
                 let wanted = Int(LE.u16([UInt8](bytes), 0))
                 if refuseNextSelects > 0 {
