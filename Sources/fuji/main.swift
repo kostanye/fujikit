@@ -21,6 +21,7 @@
 //   fuji props --read [--all | --codes D001,…] [--json [file]]   READ-ONLY live-state probe (LiveCommands.swift)
 //   fuji look-live <recipe.json> [--only …] [--snapshot f] [--dry-run]   apply a look to the live state, C1–C7 untouched
 //   fuji look-restore <snapshot.json> [--dry-run]                         undo look-live
+//   fuji shoot [--dest dir]        take one frame over USB (tether mode) and save its files (ShootCommands.swift)
 //   fuji settings-patch <in.dat> --out <out.dat> --slot N --name "X"      OFFLINE settings-file edit + checksum
 //   fuji settings-probe <file.dat> [more.dat …] [--json]   OFFLINE, read-only: structure of any settings file
 //   fuji settings-diff <before.dat> <after.dat> [--json]   OFFLINE, read-only: every changed byte, named from the candidate map
@@ -116,6 +117,7 @@ enum CLI {
             case _ where ImportCLI.commands.contains(o.command): try await ImportCLI.run(args)   // ImportCommands.swift
             case _ where RawConvCLI.commands.contains(o.command): try await RawConvCLI.run(args) // RawConvCommands.swift
             case _ where LiveCLI.commands.contains(o.command): try await LiveCLI.run(args)       // LiveCommands.swift
+            case _ where ShootCLI.commands.contains(o.command): try await ShootCLI.run(args)     // ShootCommands.swift
             case _ where BLETrialCLI.commands.contains(o.command): return try await BLETrialCLI.run(args) // BLETrialCommands.swift
             case _ where QualifyCLI.commands.contains(o.command): return try await QualifyCLI.run(args)   // QualifyCommands.swift
             case _ where LookCountsCLI.commands.contains(o.command): return try LookCountsCLI.run(args)   // LookCountsCommands.swift
@@ -175,6 +177,8 @@ enum CLI {
                                      apply a look to the CURRENT shooting state (live codes), C1–C7 untouched
           look-restore <snapshot.json> [--dry-run]
                                      undo look-live from its snapshot
+          shoot [--dest dir] [--keep-in-camera] [--rehearse]
+                                     take one frame over USB (USB TETHER SHOOTING AUTO) and save its RAW and JPEG
           settings-patch <in.dat> --out <out.dat> [--slot N --name "X"] [--set N:key=value] [--allow-hypothesis]
                                      OFFLINE: edit a settings backup, fix its checksum, check the round trip
           settings-patch <in.dat> --out <out.dat> --plan <slot-plan.json> [--allow-inferred] [--allow-hypothesis]
