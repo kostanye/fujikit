@@ -12,15 +12,22 @@ public actor FujiCamera {
         public var slotSettle: Duration
         /// Before each slot prop write (ctl0v0 spaces X100VI writes 20 ms apart).
         public var writeGap: Duration
+        /// Between tries while the camera answers DeviceBusy (at most `busyRetries` of them).
+        public var busyRetry: Duration
 
-        public init(slotSettle: Duration = .milliseconds(100), writeGap: Duration = .milliseconds(20)) {
+        public init(slotSettle: Duration = .milliseconds(100), writeGap: Duration = .milliseconds(20),
+                    busyRetry: Duration = .milliseconds(400)) {
             self.slotSettle = slotSettle
             self.writeGap = writeGap
+            self.busyRetry = busyRetry
         }
 
         public static let camera = Timing()
-        public static let immediate = Timing(slotSettle: .zero, writeGap: .zero)
+        public static let immediate = Timing(slotSettle: .zero, writeGap: .zero, busyRetry: .zero)
     }
+
+    /// How often a DeviceBusy answer is asked again: about 8 s at the camera timing.
+    static let busyRetries = 20
 
     /// Outcome of one slot write (camera.ts returns `{ rejected, mismatched }`).
     public struct WriteReport: Sendable, Equatable {
@@ -117,12 +124,12 @@ public actor FujiCamera {
 
     /// GetDevicePropValue(D18C), retried while the camera answers DeviceBusy. Read-only: nothing is set.
     private func answersUnadvertisedSlotBlock() async throws -> Bool {
-        for attempt in 0..<20 {
+        for attempt in 0...Self.busyRetries {
+            if attempt > 0 { try await Task.sleep(for: timing.busyRetry) }
             let r = try await transport.command(PTP.Op.getDevicePropValue, [UInt32(FujiProp.slot)])
             if r.isOK, !r.data.isEmpty { return true }
             guard r.code == PTP.Response.deviceBusy else { return false }
             if attempt == 0 { log("D18C probe: DeviceBusy, retrying (leave menus/playback on the camera)") }
-            try await Task.sleep(for: .milliseconds(400))
         }
         return false
     }
@@ -148,13 +155,16 @@ public actor FujiCamera {
         // GFX100S answers DeviceBusy (0x2019) for seconds at a time (menus, playback, a just-closed
         // session). Busy means "not applied, ask again": retry for up to ~8 s before treating it as a refusal.
         var busyTries = 0
-        while r.code == PTP.Response.deviceBusy && busyTries < 20 {
+        while r.code == PTP.Response.deviceBusy && busyTries < Self.busyRetries {
             busyTries += 1
             if busyTries == 1 { log("\(hex16(id)) DeviceBusy, retrying (leave menus/playback on the camera)") }
-            try await Task.sleep(for: .milliseconds(400))
+            try await Task.sleep(for: timing.busyRetry)
             r = try await transport.command(PTP.Op.setDevicePropValue, [UInt32(id)], sending: bytes)
         }
-        if busyTries > 0 { log("\(hex16(id)) " + (r.code == PTP.Response.deviceBusy ? "still busy after \(busyTries) retries" : "accepted after \(busyTries) busy retries")) }
+        if busyTries > 0 {
+            let outcome = r.isOK ? "accepted" : r.code == PTP.Response.deviceBusy ? "still busy" : "refused"
+            log("\(hex16(id)) \(outcome) after \(busyTries) busy retries")
+        }
         if r.responseMissing { log("warning: no PTP response for \(hex16(id)); assuming OK, read-back will check") }
         return r.isOK
     }
