@@ -71,6 +71,9 @@ fuji import-wifi --last 10
 # Render a RAF file using your camera's real film-simulation engine (never touches C1-C7)
 fuji rawconv DSCF0001.RAF --recipe examples/recipes/street-chrome.json
 
+# Take one frame over USB and save its RAW and JPEG (bodies with USB TETHER SHOOTING AUTO; tried only on a GFX100S 2.13)
+fuji shoot --dest ~/Pictures/tether
+
 # Inspect a FUJIFILMX-BACKUP .dat file offline (read-only)
 fuji settings-probe backup.dat
 

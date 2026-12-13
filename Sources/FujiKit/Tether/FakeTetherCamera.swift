@@ -1,0 +1,179 @@
+// A pretend GFX 100S in USB TETHER SHOOTING AUTO, for the tests and `fuji shoot --rehearse`. It only "shoots" when the
+// steps come in the right order: computer in control, half press, focus, full press. Its files are canned bytes.
+import Foundation
+
+public actor FakeTetherCamera: PTPTransport {
+    public struct Config: Sendable {
+        public var model = "GFX100S"
+        public var firmware = "2.13"
+        /// What D16E answers. Nil = DevicePropNotSupported.
+        public var usbMode: Int? = 5
+        public var offersCapture = true
+        /// D209 answers after a half press, the last one repeating.
+        public var focus: [UInt16] = [1, 1, 2]
+        /// The files one release makes.
+        public var files: [(name: String, data: Data)] = [
+            ("DSCF0001.raf", FakeRawConvCamera.tinyRAF(model: "GFX100S")),
+            ("DSCF0002.jpg", FakeRawConvCamera.tinyJPEG(width: 11648, height: 8736)),
+        ]
+        /// GetObjectHandles calls between the release and each file's appearance.
+        public var pollsPerFile = 2
+        /// Handles that were in the camera before.
+        public var alreadyThere: [UInt32] = []
+        /// StorageInfo type of the place the files are in: 3 built-in memory, 4 memory card.
+        public var storageType: UInt16 = 3
+        /// Hand over this many bytes fewer than ObjectInfo promises, for this file name.
+        public var truncated: String?
+        /// Answer DeviceBusy this many times, per operation.
+        public var busy: [UInt16: Int] = [:]
+        public var refuse: [UInt16: UInt16] = [:]
+        /// Throw a timeout on this operation.
+        public var timeoutOn: UInt16?
+        /// Throw a timeout on InitiateCapture when D208 holds this value. The shutter still fires on 0x0304.
+        public var timeoutOnRelease: UInt16?
+        /// GetObjectHandles answers DeviceBusy this many times after the frame's first file shows up (writing the rest).
+        public var busyAfterFirstFile = 0
+        /// Don't answer the half press until `letGo()`.
+        public var holdHalfPress = false
+
+        public init() {}
+    }
+
+    public private(set) var config: Config
+    /// D207 as it is now. 1 = the camera's own buttons work.
+    public private(set) var priority: UInt16 = 1
+    public private(set) var halfPressed = false
+    public private(set) var framesShot = 0
+    public private(set) var deleted: [UInt32] = []
+    public private(set) var ops: [UInt16] = []
+    public private(set) var releases: [UInt16] = []
+    public private(set) var closed = false
+
+    private static let storage: UInt32 = 0x1000_0001
+    private var release: UInt16 = 0
+    private var focusLeft: [UInt16] = []
+    private var objects: [UInt32: (name: String, data: Data)] = [:]
+    private var coming: [(polls: Int, handle: UInt32, name: String, data: Data)] = []
+    private var nextHandle: UInt32 = 0x1000
+    private var writing = 0
+    private var held: CheckedContinuation<Void, Never>?
+
+    public init(config: Config = Config()) {
+        self.config = config
+        for h in config.alreadyThere { objects[h] = ("OLD.JPG", FakeRawConvCamera.tinyJPEG(width: 8, height: 8)) }
+    }
+
+    public var handlesInCamera: [UInt32] { objects.keys.sorted() }
+    /// The half press arrived and waits for `letGo()`.
+    public var isHolding: Bool { held != nil }
+
+    public func letGo() {
+        held?.resume()
+        held = nil
+    }
+
+    public func open(timeout: Duration) async throws {}
+    public func close() async { closed = true }
+
+    public func transact(_ op: UInt16, params: [UInt32], dataOut: Data?, timeout: Duration?) async throws -> PTPResult {
+        ops.append(op)
+        if config.timeoutOn == op { throw CameraError.timeout(String(format: "PTP 0x%04X", op)) }
+        if let n = config.busy[op], n > 0 { config.busy[op] = n - 1; return PTPResult(code: PTP.Response.deviceBusy) }
+        if let code = config.refuse[op] { return PTPResult(code: code) }
+        let first = params.first ?? 0
+        switch op {
+        case PTP.Op.getDeviceInfo:
+            var info = PTPDeviceInfo()
+            info.manufacturer = "FUJIFILM"
+            info.model = config.model
+            info.deviceVersion = config.firmware
+            info.serialNumber = "00000000"
+            info.operations = [0x1001, 0x1005, 0x1007, 0x1008, 0x1009, 0x100B, 0x1015, 0x1016] + (config.offersCapture ? [0x100E] : [])
+            info.properties = [0x500D, 0xD207, 0xD208, 0xD209]
+            return ok(info.encoded())
+        case PTP.Op.getDevicePropValue: return read(UInt16(first))
+        case PTP.Op.setDevicePropValue: return write(UInt16(first), [UInt8](dataOut ?? Data()))
+        case PTP.Op.initiateCapture:
+            if config.holdHalfPress, release == LiveRelease.halfPress {
+                await withCheckedContinuation { held = $0 }
+            }
+            let r = pressed()
+            if let lost = config.timeoutOnRelease, lost == releases.last { throw CameraError.timeout("PTP 0x100E") }
+            return r
+        case PTP.Op.getStorageInfo: return ok(PTPPack.u16(Int(config.storageType)) + Data(count: 24))
+        case PTP.Op.getObjectHandles:
+            if writing > 0 { writing -= 1; return PTPResult(code: PTP.Response.deviceBusy) }
+            let noneYet = coming.count == config.files.count
+            for i in coming.indices { coming[i].polls -= 1 }
+            for c in coming where c.polls <= 0 { objects[c.handle] = (c.name, c.data) }
+            coming.removeAll { $0.polls <= 0 }
+            if noneYet, coming.count < config.files.count { writing = config.busyAfterFirstFile }
+            return ok(FujiArray.encode([FujiTether.liveViewHandle] + objects.keys.sorted()))
+        case PTP.Op.getObjectInfo:
+            guard let o = objects[first] else { return PTPResult(code: PTP.Response.invalidObjectHandle) }
+            var d = PTPObjectInfo.encode(layout: .standard, size: o.data.count, filename: o.name, captureDate: nil)
+            var id = Data()
+            id.appendLE32(Self.storage)
+            d.replaceSubrange(0..<4, with: id)
+            return ok(d)
+        case PTP.Op.getObject:
+            guard let o = objects[first] else { return PTPResult(code: PTP.Response.invalidObjectHandle) }
+            return ok(config.truncated == o.name ? o.data.dropLast(5) : o.data)
+        case FujiRawConverter.Op.deleteObject:
+            guard objects.removeValue(forKey: first) != nil else { return PTPResult(code: PTP.Response.invalidObjectHandle) }
+            deleted.append(first)
+            return ok()
+        default: return PTPResult(code: PTP.Response.operationNotSupported)
+        }
+    }
+
+    private func ok(_ d: Data = Data()) -> PTPResult { PTPResult(code: PTP.Response.ok, data: Data(d)) }
+
+    private func read(_ code: UInt16) -> PTPResult {
+        switch code {
+        case LiveProps.usbMode.code:
+            return config.usbMode.map { ok(PTPPack.u16($0)) } ?? PTPResult(code: PTP.Response.devicePropNotSupported)
+        case LiveProps.shutterSpeed.code:
+            var d = Data()
+            d.appendLE32(3906)
+            return ok(d)
+        case LiveProps.priorityMode.code: return ok(PTPPack.u16(Int(priority)))
+        case LiveProps.afStatus.code:
+            let now = focusLeft.first ?? 2
+            if focusLeft.count > 1 { focusLeft.removeFirst() }
+            return ok(PTPPack.u16(Int(now)))
+        default: return PTPResult(code: PTP.Response.devicePropNotSupported)
+        }
+    }
+
+    private func write(_ code: UInt16, _ b: [UInt8]) -> PTPResult {
+        guard b.count == 2 else { return PTPResult(code: PTP.Response.invalidDevicePropValue) }
+        switch code {
+        case LiveProps.priorityMode.code: priority = LE.u16(b, 0)
+        case LiveProps.release.code: release = LE.u16(b, 0)
+        default: return PTPResult(code: PTP.Response.devicePropNotSupported)
+        }
+        return ok()
+    }
+
+    private func pressed() -> PTPResult {
+        guard priority == LivePriority.pc.rawValue else { return PTPResult(code: PTP.Response.accessDenied) }
+        releases.append(release)
+        switch release {
+        case LiveRelease.halfPress:
+            halfPressed = true
+            focusLeft = config.focus
+        case LiveRelease.releaseHalf: halfPressed = false
+        case LiveRelease.fullPressReleaseHalf:
+            guard halfPressed, focusLeft.last == 2 || focusLeft.last == 4 else { return PTPResult(code: PTP.Response.generalError) }
+            halfPressed = false
+            framesShot += 1
+            for (i, f) in config.files.enumerated() {
+                coming.append((polls: config.pollsPerFile * (i + 1), handle: nextHandle, name: f.name, data: f.data))
+                nextHandle += 1
+            }
+        default: return PTPResult(code: PTP.Response.invalidDevicePropValue)
+        }
+        return ok()
+    }
+}
