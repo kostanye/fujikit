@@ -21,6 +21,7 @@
 //   fuji props --read [--all | --codes D001,…] [--json [file]]   READ-ONLY live-state probe (LiveCommands.swift)
 //   fuji look-live <recipe.json> [--only …] [--snapshot f] [--dry-run]   apply a look to the live state, C1–C7 untouched
 //   fuji look-restore <snapshot.json> [--dry-run]                         undo look-live
+//   fuji develop <folder|RAFs> --recipe a.json [--recipe b.json …] --out dir   batch in-camera RAW development (DevelopCommands.swift)
 //   fuji shoot [--dest dir]        take one frame over USB (tether mode) and save its files (ShootCommands.swift)
 //   fuji settings-patch <in.dat> --out <out.dat> --slot N --name "X"      OFFLINE settings-file edit + checksum
 //   fuji settings-probe <file.dat> [more.dat …] [--json]   OFFLINE, read-only: structure of any settings file
@@ -116,6 +117,7 @@ enum CLI {
             case "ble-restore": try await bleRestore(o)
             case _ where ImportCLI.commands.contains(o.command): try await ImportCLI.run(args)   // ImportCommands.swift
             case _ where RawConvCLI.commands.contains(o.command): try await RawConvCLI.run(args) // RawConvCommands.swift
+            case _ where DevelopCLI.commands.contains(o.command): return try await DevelopCLI.run(args) // DevelopCommands.swift
             case _ where LiveCLI.commands.contains(o.command): try await LiveCLI.run(args)       // LiveCommands.swift
             case _ where ShootCLI.commands.contains(o.command): try await ShootCLI.run(args)     // ShootCommands.swift
             case _ where BLETrialCLI.commands.contains(o.command): return try await BLETrialCLI.run(args) // BLETrialCommands.swift
@@ -171,6 +173,8 @@ enum CLI {
                                      copy today's photos to ~/Pictures/Dial In (fuji import-usb --help; IMPORT.md)
           rawconv <file.RAF> [--unchanged] [--recipe r.json | --variants v.json] [--out dir]
                                      re-render a RAF in the camera with other looks (D185 only, never C1–C7; rawconv --help)
+          develop <folder | file.RAF …> --recipe a.json [--recipe b.json …] --out <dir> [--preview] [--dry-run]
+                                     every RAF × every recipe, full-size JPEGs made by the camera; resumable (develop --help)
           props --read [--all | --codes D001,5005] [--json [file]]
                                      READ-ONLY: what the camera advertises and every live prop's value, decoded
           look-live <recipe.json> [--only film_sim,white_balance] [--snapshot f.json] [--dry-run]
