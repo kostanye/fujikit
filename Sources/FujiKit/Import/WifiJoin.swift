@@ -17,10 +17,10 @@ import NetworkExtension
 #endif
 
 public enum CameraNetwork {
-    /// IPv4 addresses on Wi-Fi-like interfaces (en*) in the same /24 as `host` (the camera hands out 192.168.0.x).
-    /// fuji-bridge WifiJoin.swift `addresses(near:)`.
+    /// IPv4 addresses on Wi-Fi-like interfaces (en*) whose own subnet holds `host`. Most bodies hand out 192.168.0.x;
+    /// a GFX100S (fw 2.13, 2026-12-13) gave this Mac 192.168.64.2 with netmask 255.255.0.0, so the netmask decides.
+    /// After fuji-bridge WifiJoin.swift `addresses(near:)`, which compares the first three numbers.
     public static func addresses(near host: String = FujiPTPIP.defaultHost, interface: String? = nil) -> Set<String> {
-        let prefix = host.split(separator: ".").prefix(3).joined(separator: ".") + "."
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return [] }
         defer { freeifaddrs(list) }
@@ -33,9 +33,26 @@ public enum CameraNetwork {
             var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             getnameinfo(addr, socklen_t(addr.pointee.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST)
             let text = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            if text.hasPrefix(prefix) { found.insert(text) }
+            var mask = "255.255.255.0"
+            if let m = e.ifa_netmask {
+                let bits = m.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                mask = stride(from: 24, through: 0, by: -8).map { String(bits >> UInt32($0) & 0xFF) }.joined(separator: ".")
+            }
+            if sameSubnet(text, host, mask: mask) { found.insert(text) }
         }
         return found
+    }
+
+    /// Whether two IPv4 addresses share the subnet `mask` describes. A mask shorter than /16 never counts: it would
+    /// take an unrelated network for the camera's.
+    static func sameSubnet(_ a: String, _ b: String, mask: String) -> Bool {
+        func number(_ s: String) -> UInt32? {
+            let parts = s.split(separator: ".", omittingEmptySubsequences: false).map { UInt8($0) }
+            guard parts.count == 4, !parts.contains(nil) else { return nil }
+            return parts.reduce(0) { $0 << 8 | UInt32($1!) }
+        }
+        guard let a = number(a), let b = number(b), let m = number(mask), m >= 0xFFFF_0000 else { return false }
+        return a & m == b & m
     }
 
     /// Every IPv4 address on `interface` (to say which other network macOS moved Wi-Fi to).

@@ -517,3 +517,16 @@ actor WakeGATT: GATTClient {
     func drain(_ c: String) async -> [Data] { [] }
     var isLinkUp: Bool { true }
 }
+
+@Suite("Camera network: the interface's own netmask decides")
+struct CameraNetworkSubnetTests {
+    @Test func theCamerasSubnetIsReadFromTheNetmask() {
+        #expect(CameraNetwork.sameSubnet("192.168.0.2", "192.168.0.1", mask: "255.255.255.0"))
+        // GFX100S fw 2.13, 2026-12-13: the Mac got 192.168.64.2 with a /16 mask.
+        #expect(CameraNetwork.sameSubnet("192.168.64.2", "192.168.0.1", mask: "255.255.0.0"))
+        // A home network next door is not the camera's, nor is a very wide mask.
+        #expect(!CameraNetwork.sameSubnet("192.168.1.20", "192.168.0.1", mask: "255.255.255.0"))
+        #expect(!CameraNetwork.sameSubnet("10.0.0.5", "192.168.0.1", mask: "0.0.0.0"))
+        #expect(!CameraNetwork.sameSubnet("not an address", "192.168.0.1", mask: "255.255.255.0"))
+    }
+}
