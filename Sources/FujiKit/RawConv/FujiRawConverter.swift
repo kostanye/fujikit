@@ -335,7 +335,7 @@ public actor FujiRawConverter {
         try requireOK(r1, "the RAF's object info (900C)", hint: "Is the camera in USB RAW CONV./BACKUP RESTORE?")
 
         t = ContinuousClock.now
-        let r2 = try await checked("uploading the RAF (900D)") {
+        let r2 = try await checked("uploading the RAF (900D)", retryBusy: false) {
             try await transport.command(Op.sendObject2, [], sending: data, timeout: timing.uploadTimeout)
         }
         steps.append(Step(name: "upload", ms: Self.ms(since: t), bytes: data.count))
@@ -483,9 +483,21 @@ public actor FujiRawConverter {
     }
 
     /// Runs one camera call; a transport timeout means the camera stopped answering, which is a wedge.
-    private func checked(_ what: String, _ body: () async throws -> PTPResult) async throws -> PTPResult {
+    /// DeviceBusy means "not done, ask again" (a GFX100S answers it for D185 right after the RAF upload), so the call is
+    /// repeated until the render timeout; `retryBusy: false` for the upload itself, which is never sent twice.
+    private func checked(_ what: String, retryBusy: Bool = true, _ body: () async throws -> PTPResult) async throws -> PTPResult {
         do {
-            return try await body()
+            let t = ContinuousClock.now
+            var r = try await body()
+            var tries = 0
+            while retryBusy, r.code == PTP.Response.deviceBusy, ContinuousClock.now < t + timing.renderTimeout {
+                tries += 1
+                if tries == 1 { log("\(what): DeviceBusy, retrying") }
+                try await Task.sleep(for: .milliseconds(400))
+                r = try await body()
+            }
+            if tries > 0 { log("\(what): \(PTP.Response.name(r.code)) after \(tries) busy retries") }
+            return r
         } catch let e as CameraError {
             if case .timeout = e { throw RawConvError.wedged(what) }
             throw e
