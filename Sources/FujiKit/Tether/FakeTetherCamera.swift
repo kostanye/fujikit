@@ -6,8 +6,8 @@ public actor FakeTetherCamera: PTPTransport {
     public struct Config: Sendable {
         public var model = "GFX100S"
         public var firmware = "2.13"
-        /// What D16E answers. Nil = DevicePropNotSupported, as on the GFX 100S in tether mode.
-        public var usbMode: Int?
+        /// What D16E answers. Nil = DevicePropNotSupported.
+        public var usbMode: Int? = 5
         public var offersCapture = true
         /// D209 answers after a half press, the last one repeating.
         public var focus: [UInt16] = [1, 1, 2]
@@ -141,7 +141,7 @@ public actor FakeTetherCamera: PTPTransport {
             focusLeft = config.focus
         case LiveRelease.releaseHalf: halfPressed = false
         case LiveRelease.fullPressReleaseHalf:
-            guard halfPressed, focusLeft.last == 2 else { return PTPResult(code: PTP.Response.generalError) }
+            guard halfPressed, focusLeft.last == 2 || focusLeft.last == 4 else { return PTPResult(code: PTP.Response.generalError) }
             halfPressed = false
             framesShot += 1
             for (i, f) in config.files.enumerated() {
