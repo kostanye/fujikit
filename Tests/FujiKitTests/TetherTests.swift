@@ -391,11 +391,14 @@ private actor Tap: PTPTransport {
     private var inControl = false
     /// Every property read and write fails, as when the cable is pulled.
     private var cut = false
+    /// The cable is pulled right after the camera takes this write.
+    private let cutAfter: PropWrite?
 
-    init(_ fake: FakeTetherCamera, loseAnswerTo: UInt16? = nil, dialInControl: Data? = nil) {
+    init(_ fake: FakeTetherCamera, loseAnswerTo: UInt16? = nil, dialInControl: Data? = nil, cutAfter: PropWrite? = nil) {
         self.fake = fake
         self.loseAnswerTo = loseAnswerTo
         self.dialInControl = dialInControl
+        self.cutAfter = cutAfter
     }
 
     func pullCable() { cut = true }
@@ -417,6 +420,7 @@ private actor Tap: PTPTransport {
                 loseAnswerTo = nil
                 throw CameraError.timeout("PTP 0x1016")
             }
+            if let c = cutAfter, prop == c.propID, dataOut == c.bytes { cut = true }
         }
         return r
     }
@@ -667,6 +671,97 @@ struct ShootSettingsTests {
         }
     }
 
+    // MARK: Grain size
+
+    /// A GFX 100S refuses 6 and 7, and Off reads back with the last size written (`VERIFIED-HW 2026-12-13`).
+    @Test("The fake camera takes grain as a GFX 100S does")
+    func fakeGrain() async throws {
+        let fake = FakeTetherCamera()
+        func write(_ v: Int) async throws -> UInt16 {
+            try await fake.transact(PTP.Op.setDevicePropValue, params: [0xD023], dataOut: PTPPack.u16(v), timeout: nil).code
+        }
+        func grain() async -> Data? { await fake.config.settings[0xD023] }
+        #expect(try await write(1) == PTP.Response.accessDenied)   // only once the computer has control
+        _ = try await fake.transact(PTP.Op.setDevicePropValue, params: [0xD207], dataOut: PTPPack.u16(2), timeout: nil)
+        for refused in [6, 7, 0, 8] { #expect(try await write(refused) == PTP.Response.invalidDevicePropValue) }
+        #expect(await grain() == PTPPack.u16(2))
+        #expect(try await write(1) == PTP.Response.ok)
+        #expect(await grain() == PTPPack.u16(6))
+        _ = try await write(4)
+        _ = try await write(1)
+        #expect(await grain() == PTPPack.u16(7))
+        _ = try await write(2)
+        _ = try await write(1)
+        #expect(await grain() == PTPPack.u16(6))
+    }
+
+    @Test("Grain Off comes back with its own size after a look with grain of the other size",
+          arguments: [(off: 7, look: Grain.weakSmall), (off: 6, look: Grain.strongLarge)])
+    func grainSizeBack(off: Int, look grain: Grain) async throws {
+        let (tether, fake) = try await connected { $0.settings[0xD023] = PTPPack.u16(off) }
+        let frame = try await tether.shoot(settings: ShootSettings(recipe: look { $0.grain = grain }).writes(), store: nowhere)
+        let shot = try #require(await fake.shotWith.first)
+        #expect(shot[0xD023] == PTPPack.u16(grain == .weakSmall ? 2 : 5))
+        #expect(frame.notRestored.isEmpty)
+        #expect(await fake.config.settings[0xD023] == PTPPack.u16(off))
+        await expectReleased(fake)
+    }
+
+    @Test("Grain Off that comes back with the wrong size is named, not taken for Off")
+    func grainSizeNotBack() async throws {
+        let (tether, fake) = try await connected { $0.settings[0xD023] = PTPPack.u16(7); $0.grainOffReads = 6 }
+        let frame = try await tether.shoot(settings: ShootSettings(recipe: look()).writes(), store: nowhere)
+        #expect(frame.saved.count == 2)
+        #expect(frame.notRestored.count == 1)
+        #expect(frame.notRestored.first?.hasPrefix(LiveProbe.label(0xD023)) == true)
+        #expect(await fake.config.settings[0xD023] == PTPPack.u16(6))
+        await expectReleased(fake)
+    }
+
+    @Test("A link lost between the two grain writes leaves grain on: it is named, not passed over")
+    func grainLinkLostBetweenWrites() async throws {
+        var cfg = FakeTetherCamera.Config()
+        cfg.settings[0xD023] = PTPPack.u16(7)
+        let fake = FakeTetherCamera(config: cfg)
+        let tap = Tap(fake, cutAfter: PropWrite(propID: 0xD023, bytes: PTPPack.u16(4)))
+        let tether = try await connected(through: tap)
+        let frame = try await tether.shoot(settings: ShootSettings(recipe: look()).writes(), store: nowhere)
+        #expect(frame.saved.count == 2)
+        #expect(await fake.config.settings[0xD023] == PTPPack.u16(4))   // weak, large: on
+        let grain = try #require(frame.notRestored.first { $0.hasPrefix(LiveProbe.label(0xD023)) })
+        #expect(grain.contains(LiveProbe.describe(0xD023, PTPPack.u16(7))))
+        #expect(grain.contains("not checked"))
+    }
+
+    // MARK: Image quality
+
+    @Test("With one file from the camera, the frame says which image quality made it", arguments: [6, 2])
+    func oneFileQuality(quality: Int) async throws {
+        let (tether, _) = try await connected {
+            $0.settings[0xD018] = PTPPack.u16(quality)
+            $0.files = [("DSCF0001.jpg", FakeRawConvCamera.tinyJPEG(width: 8, height: 8))]
+        }
+        let frame = try await tether.shoot(store: nowhere)
+        #expect(frame.saved.count == 1)
+        #expect(frame.imageQuality == PTPPack.u16(quality))
+    }
+
+    @Test("With RAW and JPEG the image quality isn't asked for")
+    func twoFilesQuality() async throws {
+        let (tether, _) = try await connected()
+        let frame = try await tether.shoot(store: nowhere)
+        #expect(frame.saved.count == 2)
+        #expect(frame.imageQuality == nil)
+    }
+
+    @Test("Image quality in words")
+    func qualityWords() {
+        #expect(LiveProbe.describe(0xD018, PTPPack.u16(6)) == "SUPERFINE (6)")
+        #expect(LiveProbe.describe(0xD018, PTPPack.u16(2)) == "FINE (2)")
+        #expect(LiveProbe.describe(0xD018, PTPPack.u16(7)) == "RAW+SUPERFINE (7)")
+        #expect(LiveProbe.describe(0xD018, PTPPack.u16(9)) == "9")
+    }
+
     @Test("A second frame while one is being taken is refused, and the first goes on")
     func secondShootRefused() async throws {
         let (tether, fake) = try await connected { $0.holdHalfPress = true; $0.refuseWrite = 0x500D }
@@ -704,10 +799,10 @@ struct ShootSettingsTests {
     @Test("Reading the settings, as --show does, changes nothing")
     func readOnly() async throws {
         let (tether, fake) = try await connected()
-        let codes = ShootSettings.exposureCodes + LiveLook.snapshotCodes + [LiveProps.shootingMode.code]
-        let read = try await tether.read(codes)
+        let read = try await tether.read(ShootSettings.showCodes)
         #expect(read.values[0x500D] == PTPPack.u32(3906))
         #expect(read.values[0xD037] == PTPPack.u16(1))
+        #expect(read.values[0xD018] == PTPPack.u16(7))
         #expect(await !fake.ops.contains(PTP.Op.setDevicePropValue))
         #expect(await fake.priority == 1)
     }

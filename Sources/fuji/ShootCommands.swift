@@ -12,7 +12,7 @@ enum ShootCLI {
                    [--dry-run] [--rehearse]
         fuji shoot --show [--rehearse]   print the camera's current settings; changes nothing, takes no picture
             Camera: CONNECTION MODE › USB TETHER SHOOTING AUTO, USB-C data cable, no other tethering app running.
-            Focuses, takes one picture, and saves its files (RAW and JPEG) as <dir>/<model>-<date>-<time>.RAF / .JPG.
+            Focuses, takes one picture, and saves its files (RAW, JPEG or both, by image quality) as <dir>/<model>-<date>-<time>.RAF / .JPG.
             Never touches the custom slots.
           --dest dir          where to save (default ~/Pictures/Dial In/tether)
           --keep-in-camera    don't delete the files from the camera's memory afterwards. By default a file is deleted there
@@ -91,9 +91,8 @@ enum ShootCLI {
             do {
                 let info = try await tether.connect(timeout: .seconds(timeout))
                 print("\(info.model) fw \(info.deviceVersion)")
-                let codes = [LiveProps.exposureProgram.code] + ShootSettings.exposureCodes + LiveLook.snapshotCodes
-                    + [LiveProps.shootingMode.code, LiveProps.customSettingAutoUpdate.code]
-                LiveProbe.valueLines(try await tether.read(codes), advertised: Set(info.properties), serial: info.serialNumber)
+                LiveProbe.valueLines(try await tether.read(ShootSettings.showCodes), advertised: Set(info.properties),
+                                     serial: info.serialNumber)
                     .forEach { print($0) }
                 await tether.disconnect()
             } catch {
@@ -129,6 +128,10 @@ enum ShootCLI {
             await tether.disconnect()
             let left = frame.saved.filter { !$0.deletedFromCamera }.count
             print("done: \(frame.saved.count) file(s)" + (left > 0 ? ", \(left) also still in the camera" : ""))
+            if frame.saved.count == 1 {
+                let quality = frame.imageQuality.map { LiveProbe.describe(LiveProps.imageQuality.code, $0) } ?? "not readable"
+                print("only one file: the camera's image quality (D018) is \(quality); a RAW+ setting gives RAW and JPEG")
+            }
             if !frame.notRestored.isEmpty {
                 throw CameraError.invalid("the picture is saved, but these settings are NOT back; set them on the camera: "
                     + frame.notRestored.joined(separator: "; "))

@@ -49,18 +49,21 @@ public actor FakeTetherCamera: PTPTransport {
         public var busyAfterFirstFile = 0
         /// Don't answer the half press until `letGo()`.
         public var holdHalfPress = false
+        /// Grain Off reads this whatever size came before, as a body that forgets the size would. Nil = it keeps the
+        /// last size, as a GFX 100S does.
+        public var grainOffReads: Int?
 
         public init() {}
     }
 
-    /// ISO auto 1, f/1.7, 1/250, +0.3 EV, and a Classic Chrome look.
+    /// ISO auto 1, f/1.7, 1/250, +0.3 EV, a Classic Chrome look, and RAW+SUPERFINE (read only).
     public static func sampleSettings() -> [UInt16: Data] {
         [0x500E: PTPPack.u16(3), 0x500F: PTPPack.u32(0xFFFF_FFFF), 0x5007: PTPPack.u16(170), 0x500D: PTPPack.u32(3906),
          0x5010: PTPPack.i16(333), 0xD001: PTPPack.u16(11), 0xD02E: PTPPack.u16(0), 0xD007: PTPPack.u16(400),
          0xD023: PTPPack.u16(2), 0xD029: PTPPack.u16(3), 0xD030: PTPPack.u16(2), 0xD189: PTPPack.u16(1), 0x5005: PTPPack.u16(2),
          0xD017: PTPPack.u16(10000), 0xD00B: PTPPack.i16(2), 0xD00C: PTPPack.i16(-4), 0xD320: PTPPack.i16(-10),
          0xD321: PTPPack.i16(-10), 0xD008: PTPPack.i16(20), 0x5015: PTPPack.i16(-20), 0xD01C: PTPPack.u16(0x8000),
-         0xD032: PTPPack.i16(0), 0xD104: PTPPack.i16(0), 0xD031: PTPPack.i16(0)]
+         0xD032: PTPPack.i16(0), 0xD104: PTPPack.i16(0), 0xD031: PTPPack.i16(0), 0xD018: PTPPack.u16(7)]
     }
 
     public private(set) var config: Config
@@ -85,9 +88,13 @@ public actor FakeTetherCamera: PTPTransport {
     private var nextHandle: UInt32 = 0x1000
     private var writing = 0
     private var held: CheckedContinuation<Void, Never>?
+    /// The grain size the body remembers for Off: weak or strong large (4, 5) or Off large (7).
+    private var grainLarge: Bool
 
     public init(config: Config = Config()) {
         self.config = config
+        let grain = config.settings[LiveProps.grain.code].map { Int(LE.u16([UInt8]($0), 0)) }
+        grainLarge = [4, 5, 7].contains(grain ?? 0)
         for h in config.alreadyThere { objects[h] = ("OLD.JPG", FakeRawConvCamera.tinyJPEG(width: 8, height: 8)) }
     }
 
@@ -174,6 +181,7 @@ public actor FakeTetherCamera: PTPTransport {
     }
 
     /// The gates that matter for the order: Kelvin needs white balance on Kelvin, DR400 needs ISO 400 or automatic.
+    /// Grain as a GFX 100S takes it: 6 and 7 are refused, and Off (1) reads 6 or 7 by the last size written.
     private func writeSetting(_ code: UInt16, _ b: [UInt8]) -> PTPResult {
         let refused = PTPResult(code: PTP.Response.invalidDevicePropValue)
         guard priority == LivePriority.pc.rawValue else { return PTPResult(code: PTP.Response.accessDenied) }
@@ -185,7 +193,17 @@ public actor FakeTetherCamera: PTPTransport {
         if code == LiveProps.dynamicRange.code, LE.u16(b, 0) == 400, iso > 0, iso < 400 { return refused }
         if code == LiveProps.sensitivity.code, u16(LiveProps.dynamicRange.code) == 400,
            (1..<400).contains(Int(Int32(bitPattern: LE.u32(b, 0)))) { return refused }
-        if config.ignoreWrite != code { config.settings[code] = Data(b) }
+        var value = Data(b)
+        if code == LiveProps.grain.code {
+            let g = Int(LE.u16(b, 0))
+            guard (1...5).contains(g) else { return refused }
+            if g == 1 {
+                value = PTPPack.u16(config.grainOffReads ?? (grainLarge ? 7 : 6))
+            } else if config.ignoreWrite != code {
+                grainLarge = g >= 4
+            }
+        }
+        if config.ignoreWrite != code { config.settings[code] = value }
         if let also = config.alsoSets[code] { config.settings[also.code] = also.value }
         settingWrites.append(code)
         return ok()

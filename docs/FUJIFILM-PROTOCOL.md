@@ -273,6 +273,8 @@ Other working orders exist and are reported to work on their bodies:
 | Grain Off | Writing `1` reads back as `6` or `7`. A byte-exact verifier reports a false failure for every Grain-Off look; ours accepts 1, 6 or 7 when 1 was written, nothing else | Our first verifier failed this way `VERIFIED-HW 2026-10-15`; fix `CODE`, then verified `VERIFIED-HW 2026-10-15` |
 | Why 6 or 7 | The settings file stores grain as separate strength and size bytes (section 4.3). Off keeps the previous size, so the read-back reports Off-Small or Off-Large | `HYPOTHESIS`, consistent with `VERIFIED-HW 2026-10-15` |
 | Never write 6 or 7 | Writing a 6/7 read-back value back was refused on an X-T5 | `CITED helios (MIT)` |
+| Off keeps the last size (GFX100S) | GFX100S fw 2.13, USB TETHER SHOOTING AUTO, dial on A: writing 7 was refused with `0x201C` (InvalidDevicePropValue), although the property description lists 1…7. Writing 2 (weak, small), then 1, read back 6; writing 4 (weak, large), then 1, read back 7 | `VERIFIED-HW 2026-12-13` |
+| Putting Off of a size back | `fuji shoot` puts an old 6 or 7 back by writing a weak grain of that size first when the camera holds the other size, then 1, and checks for the exact old value; a link lost between the two writes is reported as not put back | `CODE` |
 | DR Auto | `D190` reads `0xFFFF` for a DR-Auto look or while D-Range Priority is active | `CITED ctl0v0 (MIT)` (X100VI fw 1.32) |
 | Empty slot | An unset slot reads `0xFFFF` across the block | `CITED AlPeFe/fuji-ptp-core (no license stated)` |
 | Signedness | 2-byte values decode as signed for the i16 fields; mask unsigned fields with `0xFFFF` | `CODE` |
@@ -308,6 +310,12 @@ gate-aware undo: `CODE`.
 | | | | | `D1A3`, `D1A4` | `D34D`, `D00A` |
 
 Whether live changes persist across power-off, and whether they fold into a selected C slot: unknown.
+
+`D018` (image quality, live): on a GFX100S fw 2.13 in USB TETHER SHOOTING AUTO with the dial on A it read 6, and a
+frame then gave a single JPEG (`VERIFIED-HW 2026-12-13`, read only). That 6 means SUPERFINE follows the catalogue note
+(1 RAW, 2 FINE, 3 NORMAL, 4 RAW+FINE, 5 RAW+NORMAL, 6 SUPERFINE, 7 RAW+SUPERFINE), which is consistent with that frame;
+the other values are not checked on this body (`HYPOTHESIS`). `fuji shoot` only reads it: in `--show`, and to name the
+quality when a frame gives one file (`CODE`).
 
 ### 2.10 The settings file over USB
 

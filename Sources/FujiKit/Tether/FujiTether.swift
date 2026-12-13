@@ -137,6 +137,9 @@ public actor FujiTether {
         public var alreadyThere: Int
         /// Settings that couldn't be put back, in words. Empty = the camera's settings are as they were.
         public var notRestored: [String] = []
+        /// D018 as read when the camera handed over a single file (JPEG without RAW, or RAW alone): describe it with
+        /// `LiveProbe.describe(LiveProps.imageQuality.code, _:)`. Nil with more than one file, or when it couldn't be read.
+        public var imageQuality: Data?
     }
 
     /// The live view picture that bodies list permanently; it is not a photo.
@@ -297,7 +300,13 @@ public actor FujiTether {
         }
         if !failed.isEmpty { throw TetherError.incomplete(saved: saved.map(\.url.path), failed: failed) }
         if saved.isEmpty { throw TetherError.noFile(waited: wait) }
-        return Frame(saved: saved, alreadyThere: before.count)
+        var frame = Frame(saved: saved, alreadyThere: before.count)
+        if saved.count == 1 {
+            // One file where RAW + JPEG is usual: image quality says why. Only read, and the frame is saved either way.
+            let q = LiveProps.imageQuality.code
+            frame.imageQuality = try? await read([q]).values[q]
+        }
+        return frame
     }
 
     private func waitForFocus() async throws {
@@ -425,7 +434,7 @@ public actor FujiTether {
                 guard let was = old.values[w.propID] else { continue }
                 // Noted before the write: if its answer is lost, the setting may have changed all the same.
                 if !undo.contains(where: { $0.propID == w.propID }) {
-                    undo.append(PropWrite(propID: w.propID, bytes: Self.writable(w.propID, was)))
+                    undo.append(PropWrite(propID: w.propID, bytes: was))
                 }
                 if let why = try await write(w) {
                     refused.append((w, why))
@@ -443,7 +452,8 @@ public actor FujiTether {
     }
 
     /// Newest change first (Kelvin before white balance, dynamic range before ISO), and again while something differs:
-    /// one setting can block another until it is back itself. What still differs ends up in `notRestored`.
+    /// one setting can block another until it is back itself. Each must read exactly as before; what still differs
+    /// ends up in `notRestored`.
     private func putSettingsBack() async {
         guard !undo.isEmpty else { return }
         let back = Array(undo.reversed())
@@ -454,9 +464,7 @@ public actor FujiTether {
             wrong = []
             for (i, w) in back.enumerated() {
                 do {
-                    let now = try await read([w.propID]).values[w.propID]
-                    if let now, LiveLook.sameValue(w.propID, now, w.bytes) { continue }
-                    if let problem = try await write(w) { wrong.append(problem) }
+                    if let problem = try await putBack(w) { wrong.append(problem) }
                 } catch let e as CameraError where e.isLinkFailure {
                     // Nothing more can be asked: this one and every one after it are unconfirmed, whatever they are now.
                     wrong += back[i...].map { "\(Self.shouldBe($0)): not checked, \(e)" }
@@ -468,12 +476,47 @@ public actor FujiTether {
             }
             if wrong.isEmpty {
                 let now = try? await read(back.map(\.propID))
-                wrong = back.compactMap { Self.mismatch($0, now?.values[$0.propID]) }
+                wrong = back.compactMap { Self.mismatch($0, now?.values[$0.propID], exactly: true) }
             }
             if wrong.isEmpty { log("settings put back"); return }
         }
         notRestored = wrong
         log("NOT put back: \(wrong.joined(separator: "; "))")
+    }
+
+    /// One old value, written back unless it is already there. Grain Off of a known size (6 or 7) can't be written as
+    /// such: Off is written as 1 and takes the size written last, so when the camera holds the other size, a weak grain
+    /// of the right size goes first (`VERIFIED-HW 2026-12-13`). If the link is lost between the two, grain may be left
+    /// on: the error goes up, and the caller names this setting.
+    private func putBack(_ w: PropWrite) async throws -> String? {
+        let code = w.propID
+        let now = try await read([code]).values[code]
+        if Self.mismatch(w, now, exactly: true) == nil { return nil }
+        guard code == LiveProps.grain.code, let large = Self.grainSize(w.bytes), Self.grainOff(w.bytes) else {
+            return try await write(w)
+        }
+        if now.flatMap(Self.grainSize) != large {
+            let first = PropWrite(propID: code, bytes: (large ? LiveGrain.weakLarge : LiveGrain.weakSmall).bytes)
+            if let problem = try await write(first) { return "\(Self.shouldBe(w)): \(problem)" }
+        }
+        if let problem = try await write(PropWrite(propID: code, bytes: LiveGrain.off(large: nil).bytes)) {
+            return "\(Self.shouldBe(w)): \(problem)"
+        }
+        return Self.mismatch(w, try await read([code]).values[code], exactly: true)
+    }
+
+    /// Grain size from D023: true = large. Nil for plain Off (1), whose size isn't told, and for what isn't grain.
+    private static func grainSize(_ d: Data) -> Bool? {
+        guard let v = try? LiveCodec.decode(d, as: .uint16), let g = LiveGrain(wire: v) else { return nil }
+        switch g {
+        case .off(let large): return large
+        case .weakSmall, .strongSmall: return false
+        case .weakLarge, .strongLarge: return true
+        }
+    }
+
+    private static func grainOff(_ d: Data) -> Bool {
+        (try? LiveCodec.decode(d, as: .uint16)).flatMap { LiveGrain(wire: $0) }?.isOff ?? false
     }
 
     private static func shouldBe(_ w: PropWrite) -> String {
@@ -495,16 +538,13 @@ public actor FujiTether {
         return problem
     }
 
-    private static func mismatch(_ w: PropWrite, _ now: Data?) -> String? {
-        if let now, LiveLook.sameValue(w.propID, now, w.bytes) { return nil }
+    /// `exactly`: an old value put back must read as it was, grain size included. Only a grain read as plain Off (1),
+    /// size untold, takes any Off. Without it, any Off matches Off, as a look asks for Off without a size.
+    private static func mismatch(_ w: PropWrite, _ now: Data?, exactly: Bool = false) -> String? {
+        let loose = !exactly || (w.propID == LiveProps.grain.code && grainOff(w.bytes) && grainSize(w.bytes) == nil)
+        if let now, loose ? LiveLook.sameValue(w.propID, now, w.bytes) : now == w.bytes { return nil }
         let is_ = now.map { LiveProbe.describe(w.propID, $0) } ?? "unreadable"
         return "\(LiveProbe.label(w.propID)) is \(is_), not \(LiveProbe.describe(w.propID, w.bytes))"
-    }
-
-    /// Grain Off reads 6 or 7 but is written as 1.
-    private static func writable(_ code: UInt16, _ d: Data) -> Data {
-        guard code == LiveProps.grain.code, let v = try? LiveCodec.decode(d, as: .uint16), let g = LiveGrain(wire: v) else { return d }
-        return g.bytes
     }
 
     // MARK: Wire

@@ -21,6 +21,9 @@ public struct ShootSettings: Sendable, Equatable {
     public static let exposureCodes: [UInt16] = [
         LiveProps.sensitivity.code, LiveProps.fNumber.code, LiveProps.shutterSpeed.code, LiveProps.exposureBias.code,
     ]
+    /// What `fuji shoot --show` reads: the mode, exposure, the look, image quality (read only), and the dial.
+    public static let showCodes: [UInt16] = [LiveProps.exposureProgram.code] + exposureCodes + LiveLook.snapshotCodes
+        + [LiveProps.imageQuality.code, LiveProps.shootingMode.code, LiveProps.customSettingAutoUpdate.code]
     /// Everything `writes()` can produce.
     public static let codes: Set<UInt16> = Set(exposureCodes).union(LiveLook.writableCodes)
 
