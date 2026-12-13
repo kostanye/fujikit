@@ -56,7 +56,10 @@ public enum CameraCompatibility {
 
     /// Firmware with verified USB slot writes, per model key (`modelKey`). Adding a firmware here is a reviewed change
     /// after a native `fuji qualify-usb` record (docs/COMPATIBILITY.md), never automatic.
-    public static let usbVerifiedFirmware: [String: Set<String>] = ["X100VI": ["1.10", "1.31"], "X-E5": ["1.12"]]
+    public static let usbVerifiedFirmware: [String: Set<String>] = ["X100VI": ["1.10", "1.31"], "X-E5": ["1.12"],
+        // GFX100S 2.13: slot block read, C6 written with `fuji set` and read back clean, other slots unchanged
+        // (2026-12-13, owner's camera). D18C is not listed in GetDeviceInfo; FujiCamera.connect probes it.
+        "GFX100S": ["2.13"]]
 
     /// The verified firmware for a model, matched through `modelKey` on both sides: "X-E5" is keyed as written but
     /// arrives as "FUJIFILM X-E5" or "XE5", so a direct lookup with `modelKey(model)` would never find it.
@@ -75,7 +78,7 @@ public enum CameraCompatibility {
 
     /// Custom slots a body is known to have (hardware evidence only). For these, a camera that answers for fewer
     /// slots is a fault, never a smaller body. Other bodies are counted as they answer (`FujiCamera.readExistingSlots`).
-    public static let knownSlotCounts: [String: Int] = ["X100VI": 7, "X-T5": 7, "X-E5": 7]
+    public static let knownSlotCounts: [String: Int] = ["X100VI": 7, "X-T5": 7, "X-E5": 7, "GFX100S": 6]
 
     public static func knownSlotCount(model: String?) -> Int? {
         let key = modelKey(model)

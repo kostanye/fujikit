@@ -104,8 +104,27 @@ public actor FujiCamera {
         }
         isConnected = true
         if !properties.isEmpty && !properties.contains(FujiProp.slot) {
+            // Some bodies answer the slot block without listing it in GetDeviceInfo (GFX100S fw 2.13, read and written
+            // 2026-12-13). Ask for D18C once, read-only, before concluding that slot editing isn't there.
+            if try await answersUnadvertisedSlotBlock() {
+                properties.insert(FujiProp.slot)
+                log("\(model.isEmpty ? "camera" : model) does not list D18C but answers it; slot editing available")
+                return
+            }
             throw CameraError.needsUSBMode("\(model.isEmpty ? "Camera" : model) doesn't expose custom-slot editing over USB")
         }
+    }
+
+    /// GetDevicePropValue(D18C), retried while the camera answers DeviceBusy. Read-only: nothing is set.
+    private func answersUnadvertisedSlotBlock() async throws -> Bool {
+        for attempt in 0..<20 {
+            let r = try await transport.command(PTP.Op.getDevicePropValue, [UInt32(FujiProp.slot)])
+            if r.isOK, !r.data.isEmpty { return true }
+            guard r.code == PTP.Response.deviceBusy else { return false }
+            if attempt == 0 { log("D18C probe: DeviceBusy, retrying (leave menus/playback on the camera)") }
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        return false
     }
 
     public func disconnect() async {
@@ -125,7 +144,17 @@ public actor FujiCamera {
     /// SetDevicePropValue. True when the camera answered OK (camera.ts `writeProp`).
     @discardableResult
     public func writeProp(_ id: UInt16, _ bytes: Data) async throws -> Bool {
-        let r = try await transport.command(PTP.Op.setDevicePropValue, [UInt32(id)], sending: bytes)
+        var r = try await transport.command(PTP.Op.setDevicePropValue, [UInt32(id)], sending: bytes)
+        // GFX100S answers DeviceBusy (0x2019) for seconds at a time (menus, playback, a just-closed
+        // session). Busy means "not applied, ask again": retry for up to ~8 s before treating it as a refusal.
+        var busyTries = 0
+        while r.code == PTP.Response.deviceBusy && busyTries < 20 {
+            busyTries += 1
+            if busyTries == 1 { log("\(hex16(id)) DeviceBusy, retrying (leave menus/playback on the camera)") }
+            try await Task.sleep(for: .milliseconds(400))
+            r = try await transport.command(PTP.Op.setDevicePropValue, [UInt32(id)], sending: bytes)
+        }
+        if busyTries > 0 { log("\(hex16(id)) " + (r.code == PTP.Response.deviceBusy ? "still busy after \(busyTries) retries" : "accepted after \(busyTries) busy retries")) }
         if r.responseMissing { log("warning: no PTP response for \(hex16(id)); assuming OK, read-back will check") }
         return r.isOK
     }

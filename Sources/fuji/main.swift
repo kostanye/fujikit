@@ -256,6 +256,7 @@ enum CLI {
         try await withCamera(o, quiet: asJSON) { cam in
             let info = await cam.deviceInfo
             let props = Set(info.properties)
+            let slotEditing = await cam.canEditSlots
             let mode = try await cam.usbMode()
             let label = mode.flatMap { [5: "USB TETHER SHOOTING", 6: "USB RAW CONV./BACKUP RESTORE", 8: "webcam"][$0] }
             let block = Array(0xD18C...0xD1A5).map { UInt16($0) }
@@ -272,7 +273,7 @@ enum CLI {
                     model: info.model,
                     firmware: info.deviceVersion,
                     serialSuffix: info.serialNumber.isEmpty ? "?" : String(info.serialNumber.suffix(4)),
-                    slotEditing: props.contains(FujiProp.slot),
+                    slotEditing: slotEditing,
                     usbWriteStatus: status,
                     usbModeCode: mode,
                     usbModeLabel: label,
@@ -287,7 +288,7 @@ enum CLI {
             }
 
             print("manufacturer \(info.manufacturer) · model \(info.model) · firmware \(info.deviceVersion) · serial \(info.serialNumber.isEmpty ? "?" : "…" + info.serialNumber.suffix(4))")
-            print("slot editing: \(props.contains(FujiProp.slot) ? "yes" : "no") · \(props.count) properties · \(info.operations.count) operations")
+            print("slot editing: \(slotEditing ? "yes" : "no")\(slotEditing && !props.contains(FujiProp.slot) ? " (D18C answers but isn't listed)" : "") · \(props.count) properties · \(info.operations.count) operations")
             switch CameraCompatibility.usbWriteStatus(model: info.model, firmware: info.deviceVersion) {
             case .verified: print("slot writes: verified on this firmware")
             case .readOnly: print("slot writes: \(CameraCompatibility.readOnlyNotice(firmware: info.deviceVersion)) (qualify-usb --help)")
@@ -314,7 +315,7 @@ enum CLI {
         let backup = try await withCamera(o, quiet: asJSON) { cam -> SlotBackup in
             let t = ContinuousClock.now
             let b = try await cam.backup()
-            if !asJSON { print("read 7 slots in \(ms(since: t))") }
+            if !asJSON { print("read \(b.slots.count) slots in \(ms(since: t))") }
             return b
         }
         if asJSON {
@@ -379,8 +380,11 @@ enum CLI {
             // 1. Safety net first: every slot, saved before anything changes.
             let t = ContinuousClock.now
             let backup = try await cam.backup()
+            guard slot <= backup.slots.count else {
+                throw CameraError.invalid("\(backup.model) has \(backup.slots.count) custom slots, no C\(slot) (use --slot \(backup.slots.count)). Nothing was written.")
+            }
             let path = try save(backup, to: nil, o)
-            print("backed up C1–C7 in \(ms(since: t)) → \(path)")
+            print("backed up C1–C\(backup.slots.count) in \(ms(since: t)) → \(path)")
             let before = backup.slots[slot - 1]
             print("before: \(before.line)")
             // 2. Write.
@@ -426,8 +430,11 @@ enum CLI {
             try await requireVerifiedWrites(cam)
             let t = ContinuousClock.now
             let backup = try await cam.backup()
+            guard looks.count <= backup.slots.count else {
+                throw CameraError.invalid("plan has \(looks.count) looks but \(backup.model) has \(backup.slots.count) custom slots. Nothing was written.")
+            }
             let path = try save(backup, to: nil, o)
-            print("backed up C1–C7 in \(ms(since: t)) → \(path)")
+            print("backed up C1–C\(backup.slots.count) in \(ms(since: t)) → \(path)")
             let tw = ContinuousClock.now
             var clean = 0
             for (i, look) in looks.enumerated() {

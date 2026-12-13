@@ -189,6 +189,7 @@ struct LiveMCPExecutor: MCPToolExecutor {
             try await cam.connect(timeout: timeout)
             let info = await cam.deviceInfo
             let props = Set(info.properties)
+            let slotEditing = await cam.canEditSlots
             let mode = try await cam.usbMode()
             let label = mode.flatMap { [5: "USB TETHER SHOOTING", 6: "USB RAW CONV./BACKUP RESTORE", 8: "webcam"][$0] }
             let status: String = switch CameraCompatibility.usbWriteStatus(model: info.model, firmware: info.deviceVersion) {
@@ -204,7 +205,7 @@ struct LiveMCPExecutor: MCPToolExecutor {
                 model: info.model,
                 firmware: info.deviceVersion,
                 serialSuffix: info.serialNumber.isEmpty ? "?" : String(info.serialNumber.suffix(4)),
-                slotEditing: props.contains(FujiProp.slot),
+                slotEditing: slotEditing,
                 usbWriteStatus: status,
                 usbModeCode: mode,
                 usbModeLabel: label,

@@ -11,6 +11,7 @@ FujiKit refuses to guess wire encodings on untested camera bodies or firmware. R
 | **X100VI** | `1.30`, `1.32` and later | Read-only | Qualify via `fuji qualify-usb` | Secure pairing implemented (needs HW check) | Hidden-SSID WPA2 implemented (needs HW check) | Blocked |
 | **X-E5** | `1.12` | Verified | **Verified** (2026-12-03, owner's camera, [#14](https://github.com/maam00/fujikit/issues/14)) | Untested | **Verified** (secure BLE wake + hidden-SSID WPA2 + full-size JPEG `--last`, [#21](https://github.com/maam00/fujikit/issues/21)) | Blocked |
 | **X-E5** | Other firmware | Read-only | Qualify via `fuji qualify-usb` | Untested | Untested | Blocked |
+| **GFX100S** | `2.13` | Verified (D18C probed: not listed in GetDeviceInfo, answers) | **Verified** (2026-12-13, owner's camera: `fuji set --slot 6`, readback, other slots unchanged; six slots C1–C6) | Untested | Untested | Blocked |
 | **X-T5** | `4.32` | Read-only | Qualify via `fuji qualify-usb`. Community-reported: the same test passed in a third-party port (see below) | Untested | Untested | Blocked |
 | **X-H2, X-H2S, X-S20, X-T50, X-M5, X-T30 III, GFX100 II, GFX100S II, GFX100RF** | Any | Read-only | Qualify via `fuji qualify-usb` | Untested | Untested | Blocked |
 | **Older bodies (X-Trans IV and earlier)** | Any | Read-only (`fuji info`, `fuji settings-probe`) | Blocked | Untested | Untested | Blocked |
@@ -23,6 +24,18 @@ FujiKit refuses to guess wire encodings on untested camera bodies or firmware. R
 - **Firmware 1.31 (2026-12-02, same camera after the update):** the seven slots read back identical to the backup taken on 1.10. `qualify-usb --full` with the restart check passed with the same 40 values, and restore needed the same Acros and Kelvin steps for the two hidden values.
 - **A slot with no name (2026-12-02, [#14](https://github.com/maam00/fujikit/issues/14)):** the camera reports an unnamed slot's name as one null character (`01 00 00`), not as text. Up to 0.2.3 FujiKit read that as a different name after a restore, so `qualify-usb` and `fuji restore` reported a failure on a slot they had put back exactly. First reported from an X-E5 on firmware 1.12, reproduced on this X100VI on 1.31, fixed in 0.2.4. Records now also carry the `fuji` version that made them.
 - **Tones & effects:** DR100/200/400, Highlight/Shadow (including half-steps), Color, Sharpness, Clarity, Grain (with `1 → 6/7` readback equivalence), Color Chrome, Color Chrome FX Blue, and High ISO NR `-4` verified on hardware.
+
+### Verified USB Value Coverage (GFX100S 2.13)
+
+Owner's camera, 2026-12-12/13, a patched `fuji` built from `becd893`. GetDeviceInfo lists 168 properties and none of
+`D18C`–`D1A5`; `GetDevicePropValue(D18C)` answers anyway, so `FujiCamera.connect` now probes it before refusing. The slot
+block decodes with the X100VI tables (film simulations, Auto/Daylight/Custom 1/Auto White/Auto Ambience white balance,
+half-step tones, NR `0x8000`, DR Auto read as `0xFFFF`). `D18C = 7` answers DevicePropNotSupported: six slots.
+`SetDevicePropValue(D18C)` often answers DeviceBusy (0x2019) for a few seconds after connect; `writeProp` retries it
+(400 ms, up to 20 times). `fuji set --slot 6` wrote Classic Chrome, grain Weak Small, Color Chrome Strong, FX Blue Weak,
+WB Auto R+2 B−4, H −1, S −1, Color +2, Sharpness −2, NR −4, Clarity 0: 16/16 written and read back identical, nothing
+else in C6 moved, C1–C5 equal the backup. Not run: `qualify-usb` (it targets C7), `--full`, `--restart-check`,
+DR Auto writes, Kelvin, monochrome toning, the `.dat` layout (`settings-probe`: not mapped).
 
 ### Verified USB Value Coverage (X-E5 1.12)
 
